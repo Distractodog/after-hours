@@ -209,6 +209,72 @@ function woodTex(base, dark, seed) {
   });
 }
 
+// Rain running down night glass, tiled over one window.
+function rainTex() {
+  return canvasTexture(256, (g, s) => {
+    const r = rng(71);
+    g.fillStyle = '#0c1420'; g.fillRect(0, 0, s, s);
+    for (let i = 0; i < 90; i++) {
+      const x = r() * s, y = r() * s, len = 10 + r() * 90;
+      const grd = g.createLinearGradient(0, y, 0, y + len);
+      grd.addColorStop(0, 'rgba(130,160,200,0)'); grd.addColorStop(1, `rgba(170,195,230,${0.15 + r() * 0.4})`);
+      g.fillStyle = grd; g.fillRect(x, y, 1 + r() * 1.5, len);
+    }
+    speckle(g, s, r, 900, ['#9ab0d0', '#5a708c'], 2);
+  });
+}
+
+// Wear and dirt in world space, so no two metres of the building look the same.
+//   wall: stains, and scuffs along the bottom.  floor: worn paths and shallow puddles.  other: patina.
+const GRIME = { wall: 1, floor: 2, other: 3, skin: 4 };
+export function grime(m, kind, amount = 1) {
+  m.defines = { ...m.defines, GRIME_KIND: GRIME[kind] };
+  m.onBeforeCompile = (sh) => {
+    sh.uniforms.uGrime = { value: amount };
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vGrimePos;')
+      .replace('#include <begin_vertex>', `#include <begin_vertex>\nvGrimePos = ${kind === 'skin' ? 'position' : '(modelMatrix * vec4(transformed, 1.0)).xyz'};`);
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', `#include <common>
+        varying vec3 vGrimePos; uniform float uGrime; float grimeWet = 0.0; float grimeN = 0.0;
+        float gHash(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+        float gNoise(vec3 x) {
+          vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+          return mix(mix(mix(gHash(i), gHash(i + vec3(1,0,0)), f.x), mix(gHash(i + vec3(0,1,0)), gHash(i + vec3(1,1,0)), f.x), f.y),
+                     mix(mix(gHash(i + vec3(0,0,1)), gHash(i + vec3(1,0,1)), f.x), mix(gHash(i + vec3(0,1,1)), gHash(i + vec3(1,1,1)), f.x), f.y), f.z);
+        }
+        float gFbm(vec3 p) { return gNoise(p) * 0.55 + gNoise(p * 2.7) * 0.3 + gNoise(p * 7.1) * 0.15; }`)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        {
+          vec3 p = vGrimePos; float h = mod(p.y + 14.4, 3.6);
+          #if GRIME_KIND == 1
+            float n = gFbm(vec3(p.x * 1.1, p.y * 0.35, p.z * 1.1));             // drawn out downwards, like runs
+            float low = (1.0 - smoothstep(0.0, 0.9, h + (gNoise(p * 5.0) - 0.5) * 0.7)) * 0.4;
+            float d = clamp(smoothstep(0.46, 0.78, n) * 0.55 + low, 0.0, 0.85) * uGrime;
+            diffuseColor.rgb *= mix(vec3(1.0), vec3(0.46, 0.40, 0.31), d);
+          #elif GRIME_KIND == 2
+            float n = gFbm(p * 0.9);
+            diffuseColor.rgb *= mix(1.0, 0.55, smoothstep(0.42, 0.8, n) * uGrime);
+            grimeWet = smoothstep(0.63, 0.69, gFbm(p * 0.55 + 31.0)) * uGrime;
+            diffuseColor.rgb *= 1.0 - grimeWet * 0.5;
+          #elif GRIME_KIND == 4
+            float n = gFbm(p * vec3(9.0, 5.0, 9.0));                             // bruised, thin, damp
+            diffuseColor.rgb *= mix(vec3(1.0), vec3(0.42, 0.30, 0.30), smoothstep(0.38, 0.72, n) * uGrime);
+            grimeWet = 0.0;
+          #else
+            float n = gFbm(p * 2.3);
+            diffuseColor.rgb *= mix(1.0, 0.62, smoothstep(0.4, 0.8, n) * uGrime);
+          #endif
+          grimeN = n;
+        }`)
+      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+        roughnessFactor = clamp(roughnessFactor + (grimeN - 0.5) * 0.4 * uGrime, 0.04, 1.0);
+        roughnessFactor = mix(roughnessFactor, 0.06, clamp(grimeWet, 0.0, 1.0));`);
+  };
+  m.customProgramCacheKey = () => `grime${kind}`;
+  return m;
+}
+
 // tile = how many metres one repeat of the texture covers (used by the world-space UV pass)
 function std(opts, tile = 1) {
   const m = new THREE.MeshStandardMaterial(opts);
@@ -219,7 +285,7 @@ function std(opts, tile = 1) {
 export function createMaterials() {
   const wood = woodTex('#8a5a33', '#4a2c14', 5);
   const woodFire = woodTex('#7c4f26', '#2e1a08', 9);
-  return {
+  const mats = {
     concrete: std({ map: concreteTex(), roughness: 0.32, metalness: 0.0 }, 6),
     concreteStair: std({ map: concreteTex(), roughness: 0.75, color: 0xb0aa9c }, 5),
     carpet: std({ map: carpetTex(), roughness: 1 }, 1.5),
@@ -239,8 +305,8 @@ export function createMaterials() {
     brass: std({ color: 0x9a7a3a, roughness: 0.35, metalness: 0.9 }),
     red: std({ color: 0xb01818, roughness: 0.5 }),
     glassDark: std({ color: 0x05070a, roughness: 0.05, metalness: 0.2, transparent: true, opacity: 0.78 }),
-    glassClear: std({ color: 0x9fb4b8, roughness: 0.05, metalness: 0.1, transparent: true, opacity: 0.22 }),
-    windowNight: std({ color: 0x020409, roughness: 0.05, metalness: 0.6 }),
+    glassClear: std({ color: 0x55686c, roughness: 0.05, metalness: 0.1, transparent: true, opacity: 0.13 }),
+    windowNight: std({ color: 0x020409, roughness: 0.05, metalness: 0.6, emissive: 0x9ab8ff, emissiveMap: rainTex(), emissiveIntensity: 0.12 }, 1.7),
     paneRed: std({ color: 0x8a1c1c, roughness: 0.2, emissive: 0x2a0505 }),
     paneBlue: std({ color: 0x1c3f8a, roughness: 0.2, emissive: 0x050a2a }),
     paneGreen: std({ color: 0x1f6a3a, roughness: 0.2, emissive: 0x052a10 }),
@@ -268,7 +334,7 @@ export function createMaterials() {
     artA: std({ map: artTex(0), roughness: 0.8 }), artB: std({ map: artTex(1), roughness: 0.8 }),
     artC: std({ map: artTex(2), roughness: 0.8 }), artD: std({ map: artTex(3), roughness: 0.8 }),
     artE: std({ map: artTex(4), roughness: 0.8 }), artF: std({ map: artTex(5), roughness: 0.8 }),
-    glassFrost: std({ color: 0xc8d4d6, roughness: 0.6, transparent: true, opacity: 0.55 }),
+    glassFrost: std({ color: 0x59666a, roughness: 0.6, transparent: true, opacity: 0.4 }),
     chairBlue: std({ color: 0x27365c, roughness: 0.8 }),
     cabinetGrey: std({ color: 0x7c8086, roughness: 0.6, metalness: 0.3 }),
     cabinetDoor: std({ color: 0x8a8e94, roughness: 0.5, metalness: 0.35 }),
@@ -279,8 +345,18 @@ export function createMaterials() {
     steel: std({ color: 0x5d6166, roughness: 0.55, metalness: 0.6 }),
     pipe: std({ color: 0x8c8a84, roughness: 0.6, metalness: 0.5 }),
     pipeRust: std({ color: 0x5a3f2c, roughness: 0.8, metalness: 0.4 }),
+    paper: std({ color: 0xb8b4a6, roughness: 0.95 }),
+    paperOld: std({ color: 0x8f8264, roughness: 1 }),
     void: new THREE.MeshBasicMaterial({ color: 0x000000 }),
   };
+  // relief from the same pictures, then the dirt
+  for (const [name, scale] of [['concrete', 0.6], ['concreteStair', 1.2], ['carpet', 2.5], ['wall', 0.6], ['ceilingTile', 1.5], ['rawWall', 3], ['rawFloor', 2.5], ['rawCeiling', 2], ['woodDoor', 0.8], ['woodTrim', 0.8], ['deskWood', 0.8], ['tableOak', 0.8], ['shelfWood', 0.8]]) {
+    mats[name].bumpMap = mats[name].map; mats[name].bumpScale = scale;
+  }
+  for (const name of ['wall', 'rawWall', 'ceilingTile', 'ceilingSmooth', 'ceilingVault']) grime(mats[name], 'wall', name.startsWith('ceil') ? 0.7 : 1);
+  for (const [name, k] of [['concrete', 1], ['rawFloor', 1], ['concreteStair', 0.7], ['carpet', 0]]) grime(mats[name], k ? 'floor' : 'other', k || 0.8);
+  for (const name of ['woodDoor', 'woodTrim', 'woodFire', 'deskWood', 'tableOak', 'shelfWood', 'steel', 'pipe', 'pipeRust', 'metalDark', 'metalElev', 'cabinetGrey', 'cabinetDoor', 'white', 'fabricGrey', 'leatherBrown', 'chairBlue', 'brass']) grime(mats[name], 'other');
+  return mats;
 }
 
 // Rewrites UVs from world position so textures keep a constant real-world scale

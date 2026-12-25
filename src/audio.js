@@ -36,6 +36,43 @@ export class Audio {
     const d = this.noiseBuf.getChannelData(0);
     for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
 
+    // ---- event bus with an echo that suits the room: made-up impulse responses, cross-faded
+    this.sfx = ctx.createGain();
+    this.sfx.connect(this.master);
+    this.rooms = {};
+    for (const [name, secs, bright, wet] of [['soft', 0.35, 0.25, 0.25], ['hall', 1.5, 0.5, 0.5], ['stone', 2.6, 0.3, 0.75]]) {
+      const n = Math.floor(ctx.sampleRate * secs), ir = ctx.createBuffer(2, n, ctx.sampleRate);
+      for (let ch = 0; ch < 2; ch++) {
+        const o = ir.getChannelData(ch);
+        let lp = 0;
+        for (let i = 0; i < n; i++) { lp += ((Math.random() * 2 - 1) - lp) * bright; o[i] = lp * (1 - i / n) ** 3; }
+      }
+      const conv = ctx.createConvolver(); conv.buffer = ir;
+      const g = ctx.createGain(); g.gain.value = 0;
+      this.sfx.connect(g).connect(conv).connect(this.master);
+      this.rooms[name] = { gain: g, wet };
+    }
+
+    // ---- rain: louder upstairs and by the windows, gone in the basement
+    const rain = ctx.createBufferSource(); rain.buffer = this.noiseBuf; rain.loop = true;
+    const rainBp = ctx.createBiquadFilter(); rainBp.type = 'bandpass'; rainBp.frequency.value = 1400; rainBp.Q.value = 0.4;
+    this.rainGain = ctx.createGain(); this.rainGain.gain.value = 0;
+    rain.connect(rainBp).connect(this.rainGain).connect(this.master); rain.start();
+
+    // ---- dread: a low beating pair that swells with the tension
+    this.dreadGain = ctx.createGain(); this.dreadGain.gain.value = 0;
+    this.dreadGain.connect(this.master);
+    for (const f of [41, 43.5, 61.7]) {
+      const o = ctx.createOscillator(); o.type = 'triangle'; o.frequency.value = f;
+      o.connect(this.dreadGain); o.start();
+    }
+
+    // ---- generator, once it runs
+    this.genGain = ctx.createGain(); this.genGain.gain.value = 0;
+    const genLp = ctx.createBiquadFilter(); genLp.type = 'lowpass'; genLp.frequency.value = 240;
+    for (const f of [29, 58.4, 87]) { const o = ctx.createOscillator(); o.type = 'sawtooth'; o.frequency.value = f; o.connect(genLp); o.start(); }
+    genLp.connect(this.genGain).connect(this.master);
+
     // ---- walkie-talkie static: noise -> band-pass -> distortion -> gain ----
     const src = ctx.createBufferSource();
     src.buffer = this.noiseBuf; src.loop = true;
@@ -108,6 +145,7 @@ export class Audio {
 
   // sharp hit the moment it comes into view: a slammed low boom, a noise crack and a falling shriek
   stinger() {
+    if (!this.ctx) return;
     const ctx = this.ctx, t = ctx.currentTime;
     this.tone({ from: 120, to: 32, dur: 1.2, gain: 0.9, type: 'sine' });
     this.burst({ dur: 0.35, freq: 1800, q: 0.7, type: 'bandpass', gain: 0.8, attack: 0.002 });
@@ -165,7 +203,7 @@ export class Audio {
     g.gain.linearRampToValueAtTime(gain, t + attack);
     g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
     const p = ctx.createStereoPanner(); p.pan.value = Math.max(-1, Math.min(1, pan));
-    s.connect(f).connect(g).connect(p).connect(this.master);
+    s.connect(f).connect(g).connect(p).connect(this.sfx);
     s.start(t, Math.random() * 1.5, dur + 0.05);
   }
 
@@ -179,7 +217,7 @@ export class Audio {
     g.gain.setValueAtTime(0, t);
     g.gain.linearRampToValueAtTime(gain, t + 0.02);
     g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    o.connect(g).connect(this.master);
+    o.connect(g).connect(this.sfx);
     o.start(t); o.stop(t + dur + 0.05);
   }
 
@@ -252,13 +290,122 @@ export class Audio {
   // heavy step of the monster; vol already scaled by distance
   // One bare foot coming down, heel first: a heavy dull thud, then the wet slap of skin
   // flattening on the floor and the toes peeling after it. `heavy` 0..1 (a running step lands harder).
-  monsterStep(vol, pan, heavy = 0) {
+  monsterStep(vol, pan, heavy = 0, muffled = 0) {
     if (vol < 0.004) return;
     this.caption(`[${heavy ? 'Running' : 'Heavy'} footsteps${pan < -0.4 ? ', left' : pan > 0.4 ? ', right' : ''}]`, 5);
-    const g = vol * (1 + heavy * 0.5);
+    const g = vol * (1 + heavy * 0.5) * (muffled ? 0.75 : 1);
+    if (muffled) {      // through a wall only the thud arrives
+      this.burst({ dur: 0.24, freq: 75 + Math.random() * 20, gain: Math.min(0.9, g * 1.1), pan, attack: 0.012 });
+      return;
+    }
     this.burst({ dur: 0.22, freq: 95 + Math.random() * 30, gain: Math.min(0.9, g * 1.1), pan, attack: 0.006 });
     this.burst({ dur: 0.07, freq: 850 + Math.random() * 250, type: 'bandpass', q: 1.4, gain: Math.min(0.4, g * 0.45), pan, when: 0.035 });
     this.burst({ dur: 0.05, freq: 1900 + Math.random() * 600, type: 'bandpass', q: 2.5, gain: Math.min(0.16, g * 0.16), pan, when: 0.11 + Math.random() * 0.03 });
+  }
+
+  // ---- the place: called a few times a second
+  // echo: soft | hall | stone. rain, dread, generator: 0..1
+  setPlace({ echo, rain, dread, generator }) {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    for (const [name, r] of Object.entries(this.rooms)) r.gain.gain.setTargetAtTime(name === echo ? r.wet : 0, t, 0.25);
+    this.rainGain.gain.setTargetAtTime(rain * 0.09, t, 0.4);
+    this.dreadGain.gain.setTargetAtTime(dread * 0.16, t, 1.5);
+    this.genGain.gain.setTargetAtTime(generator * 0.2, t, 0.4);
+  }
+
+  thunder(near) {
+    this.caption('[Thunder]', 6);
+    this.burst({ dur: 3.2, freq: 130, gain: 0.3 + near * 0.4, attack: 0.08 });
+    this.burst({ dur: 1.6, freq: 380, gain: 0.12 + near * 0.2, attack: 0.03, when: 0.1 });
+  }
+
+  // the generator catching
+  generatorStart() {
+    this.caption('[The generator roars to life]');
+    for (let i = 0; i < 5; i++) this.burst({ dur: 0.2, freq: 150, gain: 0.7, when: i * 0.28 });
+    this.tone({ from: 20, to: 58, dur: 2, gain: 0.4, type: 'sawtooth', when: 0.4 });
+  }
+  crank() { for (let i = 0; i < 8; i++) this.burst({ dur: 0.18, freq: 260, type: 'bandpass', q: 3, gain: 0.35, when: i * 0.48 }); }
+  valve() {
+    this.caption('[Metal squeals]');
+    for (let i = 0; i < 4; i++) this.tone({ from: 620 + i * 60, to: 540 + Math.random() * 300, dur: 0.6, gain: 0.05, type: 'sawtooth', when: i * 0.72 });
+  }
+  page() { this.burst({ dur: 0.18, freq: 2600, type: 'bandpass', q: 0.8, gain: 0.14, attack: 0.05 }); }
+  keypad(ok) { for (const [i, f] of (ok ? [660, 880, 1320] : [220, 180]).entries()) this.tone({ from: f, to: f, dur: 0.14, gain: 0.1, type: 'square', when: i * 0.13 }); }
+  key() { this.tone({ from: 740, to: 740, dur: 0.05, gain: 0.05, type: 'square' }); }
+  tape() {
+    this.burst({ dur: 0.06, freq: 1500, type: 'bandpass', q: 2, gain: 0.4 });
+    this.burst({ dur: 6, freq: 700, type: 'bandpass', q: 0.7, gain: 0.05, attack: 0.5, when: 0.2 });
+    this.mutter(5, 0.05, 110);
+  }
+  throwIt() { this.burst({ dur: 0.2, freq: 900, type: 'bandpass', q: 0.8, gain: 0.1, attack: 0.08 }); }
+  smash(vol, pan) {
+    this.caption('[Glass breaks]');
+    this.burst({ dur: 0.25, freq: 3600, type: 'highpass', gain: 0.6 * vol, attack: 0.001, pan });
+    for (let i = 0; i < 7; i++) this.tone({ from: 2400 + Math.random() * 3000, to: 2000, dur: 0.12, gain: 0.05 * vol, when: 0.03 + Math.random() * 0.3 });
+  }
+  elevator() {
+    this.caption('[The elevator grinds upward]');
+    this.burst({ dur: 3.4, freq: 170, gain: 0.5, attack: 0.3 });
+    this.tone({ from: 52, to: 64, dur: 3.2, gain: 0.25, type: 'triangle' });
+    for (const [i, f] of [988, 784].entries()) this.tone({ from: f, to: f, dur: 0.7, gain: 0.12, when: 3.3 + i * 0.4 });
+  }
+  doorSlam() {
+    this.caption('[Something hits the gallery door]', 1);
+    this.burst({ dur: 0.5, freq: 120, gain: 1, attack: 0.002 });
+    this.burst({ dur: 0.2, freq: 700, type: 'bandpass', q: 1.5, gain: 0.5, attack: 0.002 });
+  }
+  breakFree() {
+    this.burst({ dur: 0.3, freq: 500, type: 'bandpass', gain: 0.8, attack: 0.002 });
+    this.gasp();
+  }
+  scuttle(vol, pan, muffled) {
+    if (vol < 0.01) return;
+    this.caption('[Something crawls]', 6);
+    for (let i = 0; i < 3; i++) this.burst({ dur: 0.05, freq: muffled ? 420 : 1300 + Math.random() * 700, type: 'bandpass', q: 1.5, gain: vol * (muffled ? 0.2 : 0.4), attack: 0.002, pan, when: i * 0.09 + Math.random() * 0.03 });
+  }
+  wheeze(vol, pan, muffled) {
+    if (vol < 0.01) return;
+    this.caption('[A long wet breath]', 8);
+    this.burst({ dur: 1.4, freq: muffled ? 300 : 620, type: 'bandpass', q: 2.2, gain: vol * 0.4, attack: 0.6, pan });
+  }
+
+  // speech with the words worn off: buzzing syllables through a vowel filter
+  mutter(secs, gain, pitch) {
+    if (!this.ctx) return;
+    const ctx = this.ctx, t0 = ctx.currentTime + 0.1;
+    for (let t = 0; t < secs; t += 0.13 + Math.random() * 0.13) {
+      if (Math.random() < 0.16) continue;
+      const o = ctx.createOscillator(), f = ctx.createBiquadFilter(), g = ctx.createGain(), at = t0 + t, d = 0.08 + Math.random() * 0.09;
+      o.type = 'sawtooth';
+      o.frequency.setValueAtTime(pitch * (0.9 + Math.random() * 0.25), at);
+      f.type = 'bandpass'; f.frequency.value = [520, 760, 1150, 1700][Math.floor(Math.random() * 4)]; f.Q.value = 4;
+      g.gain.setValueAtTime(0, at); g.gain.linearRampToValueAtTime(gain, at + 0.02); g.gain.linearRampToValueAtTime(0, at + d);
+      o.connect(f).connect(g).connect(this.master);
+      o.start(at); o.stop(at + d + 0.02);
+    }
+  }
+  // a voice on the walkie-talkie. The false one is a shade too low.
+  radioVoice(secs, wrong) {
+    this.burst({ dur: 0.12, freq: 2200, type: 'bandpass', q: 1, gain: 0.25 });
+    this.burst({ dur: secs, freq: 2400, type: 'bandpass', q: 0.8, gain: 0.03, attack: 0.05 });
+    this.mutter(secs, 0.22, wrong ? 168 : 205);
+    this.burst({ dur: 0.1, freq: 2600, type: 'bandpass', q: 1, gain: 0.2, when: secs + 0.1 });
+  }
+
+  alarm(on) {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    if (!on) { this.alarmGain?.gain.setTargetAtTime(0, t, 0.1); return; }
+    this.caption('[Alarm]', 20);
+    const o = this.ctx.createOscillator(), lfo = this.ctx.createOscillator(), depth = this.ctx.createGain(), lp = this.ctx.createBiquadFilter();
+    this.alarmGain = this.ctx.createGain();
+    o.type = 'square'; o.frequency.value = 520; lfo.type = 'square'; lfo.frequency.value = 0.9; depth.gain.value = 90;
+    lp.type = 'lowpass'; lp.frequency.value = 1100; this.alarmGain.gain.value = 0.07;
+    lfo.connect(depth).connect(o.frequency);
+    o.connect(lp).connect(this.alarmGain).connect(this.sfx);
+    o.start(); lfo.start();
   }
 
   // It is smelling round a hiding spot: two wet breaths in.

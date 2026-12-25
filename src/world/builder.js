@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { createMaterials, applyWorldUV } from './materials.js';
 import { buildProp } from './props.js';
 
@@ -26,6 +27,16 @@ export function buildWorld(data) {
   const push = (mat, geo) => (batches[mat] ||= []).push(geo);
   function box(mat, cx, cy, cz, sx, sy, sz, rotY = 0) {
     const g = new THREE.BoxGeometry(sx, sy, sz);
+    if (rotY) g.rotateY(rotY);
+    g.translate(cx, cy, cz);
+    push(mat, g);
+  }
+  // furniture: the same box with its edges eased, unless it is too small for anyone to tell
+  function softBox(mat, cx, cy, cz, sx, sy, sz, rotY = 0) {
+    const lo = Math.min(sx, sy, sz), hi = Math.max(sx, sy, sz);
+    if (lo < 0.018 || hi < 0.3 || mat.startsWith('glass') || mat === 'windowNight') { box(mat, cx, cy, cz, sx, sy, sz, rotY); return; }
+    const g = new RoundedBoxGeometry(sx, sy, sz, 1, Math.min(0.03, lo * (/fabric|leather/.test(mat) ? 0.45 : 0.22)));
+    g.setIndex([...Array(g.attributes.position.count).keys()]);      // merges only with indexed geometry
     if (rotY) g.rotateY(rotY);
     g.translate(cx, cy, cz);
     push(mat, g);
@@ -328,7 +339,7 @@ export function buildWorld(data) {
       if (rec.collider) rec.collider.enabled = rec.t < 0.5;
     };
 
-    const dynamic = HINGED.has(type) && !rec.locked || rec.isExit;
+    const dynamic = HINGED.has(type) && (!rec.locked || !!d.unlockable) || rec.isExit;
     rec.dynamic = dynamic;
     if (dynamic) {
       group.add(g);
@@ -462,8 +473,32 @@ export function buildWorld(data) {
   for (const d of data.doors) addDoor(d);
   const cyl = (mat, x, y, z, r, h) => { const g = new THREE.CylinderGeometry(r, r, h, 14); g.translate(x, y, z); push(mat, g); };
   const blob = (mat, x, y, z, rx, ry, rz) => { const g = new THREE.SphereGeometry(1, 10, 8); g.scale(rx, ry, rz); g.translate(x, y, z); push(mat, g); };
-  for (const p of data.props ?? []) buildProp(p, { box, collider, levelY, cyl, blob, warn: (w) => warnings.push(w) });
+  for (const p of data.props ?? []) buildProp(p, { box: softBox, collider, levelY, cyl, blob, warn: (w) => warnings.push(w) });
   buildLines();
+  addClutter();
+
+  // Papers, books and bits left on the floor. Seeded, so the building is the same every night.
+  function addClutter() {
+    let seed = 11;
+    const rnd = () => { seed = (seed * 9301 + 49297) % 233280; return seed / 233280; };
+    const blocked = (x, z, y) => colliders.some((c) => c.y0 < y + 0.3 && c.y1 > y + 0.05 && Math.abs(x - c.cx) < c.hx + c.hz + 0.1 && Math.abs(z - c.cz) < c.hx + c.hz + 0.1);
+    for (const r of rooms) {
+      if (r.pts.length !== 4 || /stall|steps|landing/.test(r.id)) continue;
+      const w = r.x1 - r.x0, d = r.z1 - r.z0, n = Math.min(26, Math.round(w * d * (/library|class|room_|office|archive|records/.test(r.id) ? 0.35 : 0.12)));
+      for (let i = 0; i < n; i++) {
+        const x = r.x0 + 0.3 + rnd() * (w - 0.6), z = r.z0 + 0.3 + rnd() * (d - 0.6), k = rnd(), turn = rnd() * 6;
+        if (blocked(x, z, r.y)) continue;
+        if (k < 0.82) {
+          const g = new THREE.PlaneGeometry(0.21, 0.297);
+          g.rotateX(-Math.PI / 2 + (rnd() - 0.5) * 0.06); g.rotateY(turn);
+          g.translate(x, r.y + 0.008 + rnd() * 0.006, z);
+          push(k < 0.6 ? 'paper' : 'paperOld', g);
+        } else if (/library|class|room_/.test(r.id)) {
+          box(['bookRed', 'bookBlue', 'bookTan', 'bookGreen', 'bookDark'][Math.floor(rnd() * 5)], x, r.y + 0.02, z, 0.16, 0.035, 0.23, turn);
+        }
+      }
+    }
+  }
 
   for (const [name, geos] of Object.entries(batches)) {
     const mat = mats[name];

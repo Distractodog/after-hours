@@ -1,10 +1,12 @@
 import * as THREE from 'three';
+import { grime } from './world/materials.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
 // ---------------------------------------------------------------- navigation graph
 // Built automatically from the map: nodes inside every room, a pair of nodes at every
 // passable door, and a chain of nodes up each stairwell.
-function buildNav(world, data, physics) {
+// keep(node): which nodes this creature may use at all.
+function buildNav(world, data, physics, keep = () => true) {
   const S = data.settings, FH = S.floorHeight;
   const nodes = [];
   const add = (x, y, z, extra = {}) => { const n = { id: nodes.length, x, y, z, links: [], ...extra }; nodes.push(n); return n; };
@@ -79,6 +81,7 @@ function buildNav(world, data, physics) {
     if (Math.hypot(a.x - b.x, a.z - b.z) > 14) continue;
     if (clear(a, b)) link(a, b);
   }
+  for (const n of nodes) n.links = keep(n) ? n.links.filter((l) => keep(l.to)) : [];
   // drop nodes that cannot be reached (a gap behind furniture): keep only the biggest connected part
   let main = new Set();
   const seen = new Set();
@@ -120,7 +123,7 @@ function astar(nodes, start, goal) {
 // size: a 2.5 m tall, narrow figure (under 0.46 m wide while moving) that walks hunched at about
 // 2.3 m and ducks to about 1.6 m to pass under the 2.1 m door lintels.
 const SIZE = 1.0;
-const SPEED = { patrol: 1.5, investigate: 2.1, chase: 4.0, search: 1.9, inspect: 1.9, lurk: 1.5 };
+const SPEED = { patrol: 1.5, investigate: 2.1, chase: 4.0, search: 1.9, inspect: 1.9, lurk: 1.5, hunt: 3.3 };
 // face centre in model space at 1x (model faces +z), used if the glb has no face_anchor node
 const HEAD = new THREE.Vector3(0, 2.34, 0.255);
 // Its eyes are about 2.3 m up while it walks; it also looks from a normal standing height, so
@@ -167,13 +170,19 @@ const INSPECT = { time: 3.5, perVisit: 2.25, grace: 1.2, mercy: 0.5, range: 9 };
 const LURK = { min: 20, max: 35, clickRange: 17 };
 
 export class Monster {
-  constructor({ scene, world, data, physics, player, audio, game, camera, flashlightOn, openDoor, onCatch, sightBonus }) {
+  // points: [forward, height] of head, chest ... used to tell whether the player can see it
+  constructor({ scene, world, data, physics, player, audio, game, camera, flashlightOn, openDoor, onCatch, sightBonus,
+    model = 'monster.glb', keep = (n) => n.y > -1, points = [[0.2, 2.3], [0.05, 1.7], [0, 1.1], [0, 0.5]] }) {
     Object.assign(this, { scene, world, data, physics, player, audio, game, camera, flashlightOn, openDoor, onCatch, sightBonus });
     // set by main.js as breakers are reset: seconds cut from the respawn gap, and its floor
     this.respawnCut = 0;
     this.respawnMinGap = 15;
     this.alertTarget = null;
-    this.nav = buildNav(world, data, physics);
+    this.nav = buildNav(world, data, physics, keep);
+    this.points = points;
+    this.stun = 0;                      // seconds it stands dazed
+    this.hunting = false;               // the finale: it always knows where the player is
+    this.held = false;                  // finale: still shut behind the gallery door
     // where it stands to look into each hiding spot: the nearest node in the same room (or, for a
     // restroom stall, just outside the door)
     this.spotNodes = new Map();
@@ -213,7 +222,7 @@ export class Monster {
     this.group.scale.setScalar(SIZE);
     this.group.visible = false;
     scene.add(this.group);
-    new GLTFLoader().load(`${import.meta.env.BASE_URL}models/monster.glb`, (gltf) => {
+    new GLTFLoader().load(`${import.meta.env.BASE_URL}models/${model}`, (gltf) => {
       this.model = gltf.scene;
       this.model.traverse((o) => {
         if (!o.isMesh) return;
@@ -223,6 +232,12 @@ export class Monster {
         // the sockets and the mouth are holes: pure black whatever light falls on them
         if (o.material.name === 'socket' || o.material.name === 'mouth') {
           o.material = new THREE.MeshBasicMaterial({ color: 0x000000, name: o.material.name });
+        } else if (o.material.name !== 'eye' && !o.material.userData.mottled) {
+          // pale, not white: the flashlight must not burn the detail away
+          o.material.userData.mottled = true;
+          o.material.color.multiplyScalar(0.34);
+          o.material.roughness = 0.5;
+          grime(o.material, 'skin');
         }
       });
       this.group.add(this.model);
@@ -337,6 +352,8 @@ export class Monster {
     if (!a || !b) { this.path = []; return false; }
     const p = astar(this.nav.nodes, a, b);
     if (!p) { this.path = []; return false; }
+    // already past the first node: do not walk back to it
+    if (p.length > 1 && Math.abs(p[1].y - this.pos.y) < 0.1 && this.nav.clear(this.pos, p[1])) p.shift();
     this.path = p;
     this.goal = b;
     this.prevNode = null;
@@ -400,7 +417,7 @@ export class Monster {
     const c = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld);
     if (Math.abs(this.pos.y - this.player.feetY) > 2.2) return false;
     const fx = Math.sin(this.yaw), fz = Math.cos(this.yaw);
-    const pts = [[0.2, 2.3], [0.05, 1.7], [0, 1.1], [0, 0.5]];   // [forward, height] x SIZE: head, chest, hips, legs
+    const pts = this.points;
     const v = new THREE.Vector3();
     for (const [f, h] of pts) {
       v.set(this.pos.x + fx * f * SIZE, this.pos.y + h * SIZE, this.pos.z + fz * f * SIZE);
@@ -455,7 +472,8 @@ export class Monster {
     const p = this.player;
     // walking distance from the player to every node
     const start = this.nearestNode(p.pos.x, p.feetY, p.pos.z, false);
-    const dist = new Map([[start, 0]]), open = [start];
+    // no start: the player is in the basement, where this one never goes
+    const dist = new Map([[start, 0]]), open = start ? [start] : [];
     while (open.length) {
       let bi = 0;
       for (let i = 1; i < open.length; i++) if (dist.get(open[i]) < dist.get(open[bi])) bi = i;
@@ -492,6 +510,7 @@ export class Monster {
 
   // the player got away (or it found nobody): walk off and vanish once out of sight
   leave() {
+    if (this.hunting) { this.state = 'hunt'; return; }
     this.phase = 'leaving';
     this.state = 'patrol';
     this.pickFarNode();
@@ -670,10 +689,50 @@ export class Monster {
     return best;
   }
 
+  // ---- dazed: broken free from, or hearing its name
+  daze(seconds) {
+    this.stun = seconds;
+    this.path = [];
+    this.inspect = null;
+    this.notice = 0;
+    this.lastSeen = { x: this.pos.x, y: this.pos.y, z: this.pos.z };
+    if (this.state !== 'hunt') this.state = 'investigate';
+  }
+
+  updateStun(dt) {
+    if (this.stun <= 0) return false;
+    this.stun -= dt;
+    this.play('Idle', 0.4);
+    this.mixer.update(dt);
+    this.group.position.copy(this.pos);
+    this.group.rotation.y = this.yaw;
+    return true;
+  }
+
+  // ---- the finale: it starts behind the jammed gallery door and comes for the player
+  startHunt(at) {
+    this.pos.set(at.x, this.world.levelY(at.floor), at.z);
+    Object.assign(this, { phase: 'active', state: 'hunt', path: [], hunting: true, held: true, inspect: null, stun: 0, notice: 0, seesPlayer: false, repath: 0 });
+    this.group.visible = true;
+  }
+
+  updateHunt(dt) {
+    const p = this.player;
+    this.repath -= dt;
+    if (p.hidden && this.flatDistToPlayer() < 4 && this.beginInspect(p.hidden.spot)) return;
+    if (this.repath <= 0 || !this.path.length) { this.repath = 0.8; this.goTo(p.pos.x, p.feetY, p.pos.z); }
+  }
+
+  // 0 (clear line to the player) or 1 (walls in between): muffles its sounds
+  muffle() {
+    const p = this.player.pos, dx = p.x - this.pos.x, dz = p.z - this.pos.z, d = Math.hypot(dx, dz);
+    if (d < 0.5) return 0;
+    return this.physics.raycast(this.pos.x, this.pos.y + 1.2, this.pos.z, dx / d, 0, dz / d, d, false, true) < d ? 1 : 0;
+  }
+
   // ---- main update
   update(dt) {
     if (!this.ready) return;
-    if (this.game.state === 'dying') { this.updateScare(dt); return; }
     const p = this.player;
 
     if (this.phase === 'gone') {
@@ -693,6 +752,10 @@ export class Monster {
       this.game.hideSeen = false;
       this.beginInspect(p.hidden.spot, true);
     }
+
+    if (this.updateStun(dt)) return;
+    if (this.held) { this.play('Idle'); this.mixer.update(dt); this.visible = this.playerCanSee(); this.group.position.copy(this.pos); return; }
+    if (this.hunting && !['chase', 'inspect', 'hunt'].includes(this.state)) this.state = 'hunt';
 
     this.senseTimer -= dt;
     if (this.senseTimer <= 0) {
@@ -722,7 +785,7 @@ export class Monster {
       }
     }
     const heard = this.hear();
-    if (heard && this.state !== 'chase' && !this.inspect?.certain) {
+    if (heard && !this.hunting && this.state !== 'chase' && !this.inspect?.certain) {
       this.inspect = null;
       if (this.phase === 'leaving') this.phase = 'active';
       this.state = 'investigate';
@@ -765,6 +828,8 @@ export class Monster {
       if (d < CATCH_DIST && Math.abs(p.feetY - this.pos.y) < 1.0 && this.seesPlayer) { this.onCatch(); return; }
     } else if (this.state === 'inspect') {
       if (this.updateInspect(dt)) return;
+    } else if (this.state === 'hunt') {
+      this.updateHunt(dt);
     } else if (this.state === 'lurk') {
       this.updateLurk(dt);
     } else if (this.state === 'search') {
@@ -813,7 +878,7 @@ export class Monster {
       const crossed = b >= a ? Math.floor(b) - Math.floor(a) : 1;      // wrapped round the loop end
       if (crossed > 0) {
         const vol = this.stepVolume();
-        this.audio.monsterStep(vol, this.panToPlayer(), cur.getClip().name === 'Run' ? 1 : 0);
+        this.audio.monsterStep(vol, this.panToPlayer(), cur.getClip().name === 'Run' ? 1 : 0, this.muffle());
       }
     }
     this.lastClipTime = cur?.time ?? 0;
@@ -880,7 +945,7 @@ export class Monster {
       const l = prev.links.find((k) => k.to === next && k.door);
       if (l && l.door.t < 0.85) {
         // in no hurry: stop and listen at the door first
-        if (l.door.target !== 1 && this.state !== 'chase' && !this.inspect?.certain) {
+        if (l.door.target !== 1 && !this.hunting && this.state !== 'chase' && !this.inspect?.certain) {
           if (this.listenFor !== l.door) {
             this.listenFor = l.door;
             this.listenTimer = 1.2 + Math.random() * 1.6;
@@ -911,7 +976,9 @@ export class Monster {
   // ---- jump scare: the face fills the screen
   startScare() {
     this.scareTime = 0;
-    const face = new THREE.PointLight(0xffe6cc, 1.6, 3, 1.5);
+    this.beforeScare = { pos: this.pos.clone(), yaw: this.yaw };
+    this.group.visible = true;
+    const face = this.faceLight = new THREE.PointLight(0xffe6cc, 4, 3, 1.5);
     face.position.set(0, -0.12, 0.05);
     this.camera.add(face);
     const scream = this.actions.Scream;
@@ -923,6 +990,18 @@ export class Monster {
       scream.play();
       this.current = scream;
     } else this.play('Run', 3);
+  }
+
+  // the player broke free: put it back where it stood
+  endScare() {
+    this.camera.remove(this.faceLight);
+    this.pos.copy(this.beforeScare.pos);
+    this.yaw = this.beforeScare.yaw;
+    this.group.quaternion.identity();
+    this.group.scale.setScalar(SIZE);
+    this.mixer.stopAllAction();
+    this.current = null;
+    this.play('Idle', 1, 0);
   }
 
   updateScare(dt) {

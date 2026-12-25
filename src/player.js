@@ -41,6 +41,8 @@ export class Player {
     this.gasping = false;    // ran out: cannot hold again until some breath is back
     this.onGasp = null;
     this.sensitivity = 1;
+    this.axis = { f: 0, s: 0 };   // analogue stick or touch joystick
+    this.adrenaline = 1;          // multiplies how fast stamina comes back
     camera.rotation.order = 'YXZ';
 
     addEventListener('keydown', (e) => {
@@ -52,9 +54,13 @@ export class Player {
     addEventListener('blur', () => this.keys.clear());
     dom.addEventListener('mousemove', (e) => {
       if (document.pointerLockElement !== dom || !this.active) return;
-      this.yaw -= e.movementX * 0.0022 * this.sensitivity;
-      this.pitch = Math.max(-1.45, Math.min(1.45, this.pitch - e.movementY * 0.0022 * this.sensitivity));
+      this.look(e.movementX * 0.0022, e.movementY * 0.0022);
     });
+  }
+
+  look(dx, dy) {
+    this.yaw -= dx * this.sensitivity;
+    this.pitch = Math.max(-1.45, Math.min(1.45, this.pitch - dy * this.sensitivity));
   }
 
   // facingDeg: 0 = toward stairwell B (+x), 90 = toward the right-hand side (+z), 180 = toward A, 270 = left
@@ -92,9 +98,10 @@ export class Player {
       if (k.has('KeyS') || k.has('ArrowDown')) f -= 1;
       if (k.has('KeyD') || k.has('ArrowRight')) s += 1;
       if (k.has('KeyA') || k.has('ArrowLeft')) s -= 1;
+      f += this.axis.f; s += this.axis.s;
     }
     const wantsMove = f !== 0 || s !== 0;
-    const len = Math.hypot(f, s) || 1;
+    const len = Math.max(1, Math.hypot(f, s));
     f /= len; s /= len;
 
     // breath
@@ -115,7 +122,7 @@ export class Player {
       this.stamina -= dt / SPRINT_SECONDS;
       if (this.stamina <= 0) { this.stamina = 0; this.exhausted = true; }
     } else {
-      this.stamina = Math.min(1, this.stamina + dt / (wantsMove ? REGEN_WALKING : REGEN_STANDING));
+      this.stamina = Math.min(1, this.stamina + (dt * this.adrenaline) / (wantsMove ? REGEN_WALKING : REGEN_STANDING));
       if (this.stamina > 0.25) this.exhausted = false;
     }
 

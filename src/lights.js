@@ -75,13 +75,13 @@ export class Lights {
 
   // A breaker was reset: every fixture on that floor stutters on for a moment, then most stay
   // on and a few keep flickering. floorHeight turns a fixture's ceiling height into its floor.
-  powerFloor(floor, floorHeight) {
+  powerFloor(floor, floorHeight, instant = false) {
     if (floor < 1) return; // the basement is never powered
     this.fixtures.forEach((f, i) => {
       if (Math.floor(f.y / floorHeight) + 1 !== floor) return;
       f.final = hash(i + 501) < 0.85 ? 'on' : 'flicker';
       f.mode = 'flicker';
-      f.warm = 0.15 + Math.random() * 1.6;
+      f.warm = instant ? 0 : 0.15 + Math.random() * 1.6;
       f.timer = Math.random() * 0.1;
     });
     this.timer = 0;
@@ -98,6 +98,14 @@ export class Lights {
     if (!best) return false;
     Object.assign(best, { mode: 'flicker', final: 'off', warm: 1.1, timer: 0 });
     return true;
+  }
+
+  // Every light round this spot goes out, one after the other (the finale: they die as it comes).
+  killAround(x, y, z, r) {
+    for (const f of this.fixtures) {
+      if (f.mode === 'off' || f.final === 'off' || Math.abs(f.ly - y - 2.5) > 2 || Math.hypot(f.x - x, f.z - z) > r) continue;
+      Object.assign(f, { mode: 'flicker', final: 'off', warm: 0.2 + Math.random() * 0.5, timer: 0 });
+    }
   }
 
   // Is this spot anywhere near a fixture that is on or flickering?

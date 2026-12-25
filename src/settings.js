@@ -1,6 +1,7 @@
 // Player options, kept in localStorage, and what each difficulty changes.
 const KEY = 'delphi-settings';
-const DEFAULTS = { difficulty: 'normal', sensitivity: 1, volume: 0.9, brightness: 1, captions: true, calm: false };
+const DEFAULTS = { difficulty: 'normal', sensitivity: 1, volume: 0.9, brightness: 1, captions: true, calm: matchMedia('(prefers-reduced-motion: reduce)').matches,
+  quality: matchMedia('(pointer: coarse)').matches ? 'low' : 'medium' };
 
 export const DIFFICULTY = {
   // batteryLife: seconds of light per battery. breath: seconds it can be held. gap: multiplies the
@@ -15,6 +16,7 @@ function load() {
   try { saved = JSON.parse(localStorage.getItem(KEY)) ?? {}; } catch { /* blocked or corrupt: use defaults */ }
   const s = { ...DEFAULTS };
   for (const k of Object.keys(DEFAULTS)) if (typeof saved[k] === typeof DEFAULTS[k]) s[k] = saved[k];
+  if (!['low', 'medium', 'high'].includes(s.quality)) s.quality = DEFAULTS.quality;
   if (!Object.hasOwn(DIFFICULTY, s.difficulty)) s.difficulty = DEFAULTS.difficulty;
   return s;
 }

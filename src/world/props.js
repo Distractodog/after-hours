@@ -124,6 +124,15 @@ export function buildProp(p, api) {
       for (const x of p.xs) for (const z of p.zs) buildProp({ type: 'studentDesk', floor: p.floor, x, z, rot: p.rot }, api);
       break;
     }
+    case 'window': {
+      // tall window with a white frame, night outside; the front (-z) faces the room
+      const w = p.w ?? 1.1, h = p.h ?? 1.6, y = p.yc ?? 1.75;
+      B('windowNight', 0, y, 0, w, h, 0.03);
+      for (const s of [-1, 1]) { B('white', s * (w / 2 + 0.04), y, -0.01, 0.08, h + 0.16, 0.08); B('white', 0, y + s * (h / 2 + 0.04), -0.01, w, 0.08, 0.08); }
+      B('white', 0, y, -0.02, 0.04, h, 0.04); B('white', 0, y + h * 0.12, -0.02, w, 0.04, 0.04);
+      B('white', 0, y - h / 2 - 0.1, -0.06, w + 0.24, 0.04, 0.18);
+      break;
+    }
     case 'whiteboard': {
       const w = p.w ?? 3;
       B('whiteboard', 0, 1.45, 0, w, 1.2, 0.03);
