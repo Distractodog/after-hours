@@ -87,6 +87,24 @@ export class Lights {
     this.timer = 0;
   }
 
+  // The lit fixture nearest the camera stutters and dies. Returns false if none is close.
+  kill(cam) {
+    let best = null, bd = 9;
+    for (const f of this.fixtures) {
+      if (!f.lit || f.warm !== undefined || Math.abs(f.ly - cam.y) > 2) continue;
+      const d = Math.hypot(f.x - cam.x, f.z - cam.z);
+      if (d < bd) { bd = d; best = f; }
+    }
+    if (!best) return false;
+    Object.assign(best, { mode: 'flicker', final: 'off', warm: 1.1, timer: 0 });
+    return true;
+  }
+
+  // Is this spot anywhere near a fixture that is on or flickering?
+  litNear(x, y, z, r = 7) {
+    return this.fixtures.some((f) => f.mode !== 'off' && Math.abs(f.ly - y - 2.5) < 2 && Math.hypot(f.x - x, f.z - z) < r);
+  }
+
   update(dt, cam) {
     if (!this.review) {
       for (const f of this.fixtures) {
@@ -95,8 +113,8 @@ export class Lights {
           f.warm -= dt;
           if (f.warm <= 0) {
             f.mode = f.final; delete f.warm;
-            f.lit = true;
-            this.paint(f, true);
+            f.lit = f.mode !== 'off';
+            this.paint(f, f.lit);
             continue;
           }
         }
@@ -105,6 +123,7 @@ export class Lights {
           f.lit = !f.lit;
           f.timer = f.warm !== undefined ? 0.03 + Math.random() * 0.15
             : f.lit ? 0.04 + Math.random() * (Math.random() < 0.3 ? 2.5 : 0.25) : 0.05 + Math.random() * 1.4;
+          if (this.calm) f.timer = Math.max(f.timer, 0.6);   // reduced flashing
           this.paint(f, f.lit);
         }
       }

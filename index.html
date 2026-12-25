@@ -28,8 +28,17 @@
       #msg { position: fixed; left: 0; right: 0; bottom: 18%; text-align: center; font-size: 18px; color: #fff; text-shadow: 0 1px 4px #000; z-index: 6; pointer-events: none; opacity: 0; transition: opacity .25s; }
       #staminaWrap { position: fixed; left: 24px; bottom: 24px; width: 180px; height: 6px; background: rgba(255,255,255,.12); z-index: 6; pointer-events: none; }
       #stamina { height: 100%; width: 100%; background: #d8d8d8; }
-      #stamina.low { background: #b33; }
-      #objective { position: fixed; left: 24px; bottom: 40px; font-size: 13px; line-height: 1.5; color: #e8c890; text-shadow: 0 1px 3px #000; white-space: pre; z-index: 6; pointer-events: none; }
+      #stamina.low, #battery.low, #breath.low { background: #b33; }
+      #batteryWrap { position: fixed; left: 24px; bottom: 14px; width: 180px; height: 4px; background: rgba(255,255,255,.12); z-index: 6; pointer-events: none; }
+      #battery { height: 100%; width: 100%; background: #e8c860; }
+      #breathWrap { position: fixed; left: 50%; bottom: 12%; width: 220px; height: 5px; margin-left: -110px; background: rgba(255,255,255,.15); z-index: 6; pointer-events: none; display: none; }
+      #breath { height: 100%; width: 100%; background: #9cc8e0; }
+      #caption { position: fixed; left: 0; right: 0; bottom: 6%; text-align: center; font-size: 14px; color: #ccc; text-shadow: 0 1px 3px #000; z-index: 6; pointer-events: none; }
+      .screen .sub { margin-left: 12px; }
+      .screen select, .screen input { font: inherit; accent-color: #aaa; vertical-align: middle; }
+      .screen select { color: #eee; background: #1a1a1a; border: 1px solid #666; padding: 4px 8px; }
+      .screen :focus-visible { outline: 2px solid #e8c890; outline-offset: 2px; }
+      #objective { position: fixed; left: 24px; bottom: 44px; font-size: 13px; line-height: 1.5; color: #e8c890; text-shadow: 0 1px 3px #000; white-space: pre; z-index: 6; pointer-events: none; }
       #holdWrap { position: fixed; left: 50%; top: calc(56% + 24px); width: 180px; height: 5px; margin-left: -90px; background: rgba(255,255,255,.15); z-index: 6; pointer-events: none; display: none; }
       #hold { height: 100%; width: 0; background: #ffd070; }
       #vignette { position: fixed; inset: 0; z-index: 4; pointer-events: none; opacity: 0; transition: opacity .3s; background: radial-gradient(ellipse at center, rgba(0,0,0,0) 25%, rgba(0,0,0,.93) 78%); }
@@ -47,26 +56,45 @@
     <div id="msg"></div>
     <div id="objective"></div>
     <div id="holdWrap"><div id="hold"></div></div>
+    <div id="caption"></div>
+    <div id="breathWrap"><div id="breath"></div></div>
+    <div id="batteryWrap"><div id="battery"></div></div>
     <div id="staminaWrap"><div id="stamina"></div></div>
 
     <div id="title" class="screen show">
       <div>
         <h1>AFTER HOURS</h1>
-        <p>The school is locked for the night. You are not alone in it.<br />The power is out and the front door in reception will not open without it.<br />Find the fuses and reset the breaker panel on each floor. Then get out.</p>
+        <p>Delphi is locked for the night. You are not alone in it.<br />The power is out and the front door in reception will not open without it.<br />Find the fuses and reset the breaker panel on each floor. Then get out.</p>
         <table>
           <tr><td>W A S D</td><td>move</td></tr>
           <tr><td>Mouse</td><td>look</td></tr>
           <tr><td>Shift</td><td>sprint (drains stamina)</td></tr>
+          <tr><td>C</td><td>crouch: silent, harder to see, eases doors open</td></tr>
+          <tr><td>Space</td><td>hold your breath while hiding</td></tr>
           <tr><td>E</td><td>interact: doors, fuses, hiding spots<br />hold at a breaker panel to reset it</td></tr>
           <tr><td>F</td><td>flashlight on / off</td></tr>
+          <tr><td>R</td><td>change the flashlight battery</td></tr>
         </table>
-        <p>Your walkie-talkie crackles louder the closer it gets.<br />Sprinting and doors make noise. Light makes you easy to see.<br />A breaker is loud, and a lit floor hides nothing.</p>
-        <button id="startBtn">START</button>
+        <p>Your walkie-talkie crackles when it is near. Do not trust the silence.<br />It listens. It checks hiding places. It remembers yours.</p>
+        <button id="startBtn">START</button><button class="openSettings sub">SETTINGS</button>
       </div>
     </div>
-    <div id="paused" class="screen"><div><h1>PAUSED</h1><button id="resumeBtn">RESUME</button></div></div>
+    <div id="paused" class="screen"><div><h1>PAUSED</h1><button id="resumeBtn">RESUME</button><button class="openSettings sub">SETTINGS</button></div></div>
+    <div id="settings" class="screen"><div>
+      <h1>SETTINGS</h1>
+      <table>
+        <tr><td><label for="sDiff">Difficulty</label></td><td><select id="sDiff" data-setting="difficulty"><option value="easy">Easy</option><option value="normal">Normal</option><option value="nightmare">Nightmare</option></select></td></tr>
+        <tr><td><label for="sSens">Mouse sensitivity</label></td><td><input id="sSens" type="range" min="0.3" max="3" step="0.1" data-setting="sensitivity" /></td></tr>
+        <tr><td><label for="sVol">Volume</label></td><td><input id="sVol" type="range" min="0" max="1" step="0.05" data-setting="volume" /></td></tr>
+        <tr><td><label for="sBright">Brightness</label></td><td><input id="sBright" type="range" min="0.6" max="2" step="0.1" data-setting="brightness" /></td></tr>
+        <tr><td><label for="sCap">Sound captions</label></td><td><input id="sCap" type="checkbox" data-setting="captions" /></td></tr>
+        <tr><td><label for="sCalm">Reduced flashing and shaking</label></td><td><input id="sCalm" type="checkbox" data-setting="calm" /></td></tr>
+      </table>
+      <p>Difficulty is fixed once a night begins.</p>
+      <button id="settingsBack">BACK</button>
+    </div></div>
     <div id="win" class="screen"><div><h1>YOU GOT OUT</h1><p>The lights hum behind you as the front door swings shut.</p><button class="restart">PLAY AGAIN</button></div></div>
-    <div id="dead" class="screen"><div><h1>IT FOUND YOU</h1><button class="restart">RESTART</button></div></div>
+    <div id="dead" class="screen"><div><h1>IT FOUND YOU</h1><p id="deathReason"></p><button class="restart">RESTART</button></div></div>
     <div id="face"><canvas id="faceCanvas"></canvas></div>
     <script type="module" src="/src/main.js"></script>
   </body>

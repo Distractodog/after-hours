@@ -8,6 +8,8 @@ import { Minimap } from './minimap.js';
 import { Lights } from './lights.js';
 import { Audio } from './audio.js';
 import { Monster } from './monster.js';
+import { Director } from './director.js';
+import { settings, bindSettings, DIFFICULTY } from './settings.js';
 
 const params = new URLSearchParams(location.search);
 const data = params.get('map') === 'test' ? testData : mapData;
@@ -60,6 +62,7 @@ flashlight.shadow.camera.far = 26;
 flashlight.shadow.bias = -0.0008;
 camera.add(flashlight, flashlight.target);
 let flashOn = true;
+let flashDip = 0;          // seconds left of a flicker
 
 // the walkie-talkie held in the lower right of the view
 const walkie = new THREE.Group();
@@ -78,10 +81,24 @@ const walkie = new THREE.Group();
 }
 function setFlash(on) {
   flashOn = on;
-  flashlight.intensity = on ? 55 : 0;
-  walkie.userData.lens.material.color.set(on ? 0xfff4d0 : 0x222222);
 }
-setFlash(true);
+// a flat battery still gives a faint glow, too weak to be seen by, so nobody is stuck in the dark
+const flashVisible = () => flashOn && game.battery > 0;
+function updateFlash(dt) {
+  if (flashOn && game.state === 'playing') {
+    const before = game.battery;
+    game.battery = Math.max(0, game.battery - dt / game.diff.batteryLife);
+    if (before > 0.2 && game.battery <= 0.2) say(game.spares ? 'The light is fading. Press R to change the battery.' : 'The light is fading.');
+    // it stutters when the battery is low and when the monster is close
+    const risk = Math.max(game.battery < 0.15 ? 0.6 : 0, audio.staticLevel > 0.4 ? audio.staticLevel : 0);
+    if (flashDip <= 0 && Math.random() < risk * dt * (settings.calm ? 0.3 : 1.5)) flashDip = 0.06 + Math.random() * 0.12;
+  }
+  flashDip -= dt;
+  let i = !flashOn || director.blackout ? 0 : game.battery <= 0 ? 4 : 55 * Math.min(1, 0.35 + game.battery * 3.25);
+  if (flashDip > 0) i *= settings.calm ? 0.6 : 0.15;
+  flashlight.intensity = i;
+  walkie.userData.lens.material.color.set(i > 0 ? 0xfff4d0 : 0x222222);
+}
 
 // ---------- game state ----------
 const game = {
@@ -93,6 +110,11 @@ const game = {
   noises: [],            // things the monster can hear: { x, y, z, radius }
   monster: null,
   time: 0,
+  diff: DIFFICULTY[settings.difficulty],   // fixed when the run starts
+  battery: 1,            // charge of the one in the flashlight, 0..1
+  spares: 0,
+  hideSeen: false,       // the monster watched the player get into the current hiding spot
+  started: false,
 };
 function noise(x, y, z, radius, global = false) {
   game.noises.push({ x, y, z, radius, global });
@@ -127,9 +149,12 @@ function makeFuse(glow = true) {
 // fuses: one per panel, at distinct random entries of keySpawns
 const panelData = data.panels ?? [];
 const fuses = [];
+const batteries = [];
+let batterySpots = [];     // spawn points left over by the fuses
 {
   const spots = [...(data.keySpawns ?? [])];
   for (let i = spots.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [spots[i], spots[j]] = [spots[j], spots[i]]; }
+  batterySpots = spots.slice(panelData.length);
   for (const sp of spots.slice(0, panelData.length)) {
     const mesh = makeFuse();
     mesh.rotation.z = Math.PI / 2;                 // lying on its side
@@ -138,6 +163,23 @@ const fuses = [];
     holder.position.set(sp.x, world.levelY(sp.floor) + (sp.y ?? 0.05) + 0.018, sp.z);
     scene.add(holder);
     fuses.push({ id: sp.id, spawn: sp, mesh: holder, taken: false });
+  }
+}
+
+function spawnBatteries(n) {
+  const body = new THREE.MeshStandardMaterial({ color: 0x2f6b3a, emissive: 0x0c2a12, roughness: 0.4, metalness: 0.4 });
+  const tip = new THREE.MeshStandardMaterial({ color: 0xc9a040, emissive: 0x2a1c00, roughness: 0.35, metalness: 0.85 });
+  for (const sp of batterySpots.slice(0, n)) {
+    const g = new THREE.Group();
+    for (const dx of [-0.02, 0.02]) {
+      const cell = new THREE.Mesh(new THREE.CylinderGeometry(0.017, 0.017, 0.07, 12), body);
+      const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.007, 0.007, 0.01, 8), tip);
+      cell.position.set(dx, 0.035, 0); cap.position.set(dx, 0.075, 0);
+      g.add(cell, cap);
+    }
+    g.position.set(sp.x, world.levelY(sp.floor) + (sp.y ?? 0.05), sp.z);
+    scene.add(g);
+    batteries.push({ id: sp.id, spawn: sp, mesh: g, taken: false });
   }
 }
 
@@ -207,9 +249,9 @@ function resetPanel(p) {
 }
 
 // ---------- UI ----------
-const ui = { prompt: $('prompt'), msg: $('msg'), stamina: $('stamina'), objective: $('objective'), holdWrap: $('holdWrap'), hold: $('hold'), vignette: $('vignette'), hud: $('hud') };
+const ui = { prompt: $('prompt'), msg: $('msg'), stamina: $('stamina'), objective: $('objective'), holdWrap: $('holdWrap'), hold: $('hold'), vignette: $('vignette'), hud: $('hud'), battery: $('battery'), breathWrap: $('breathWrap'), breath: $('breath'), caption: $('caption') };
 function updateObjectiveHud() {
-  ui.objective.textContent = `Power: ${game.power} / ${panels.length}\nFuses carried: ${game.fuses}`;
+  ui.objective.textContent = `Power: ${game.power} / ${panels.length}\nFuses carried: ${game.fuses}\nSpare batteries: ${game.spares}`;
 }
 updateObjectiveHud();
 let hinted = false;
@@ -218,6 +260,15 @@ function startHint() {
   hinted = true;
   say('The power is out. Find fuses and reset the breaker on each floor.', 5);
 }
+// captions for sounds; the same text does not repeat until its cooldown is over
+let captionTimer = 0;
+const captionAt = new Map();
+audio.onCaption = (text, cooldown) => {
+  if (!settings.captions || game.state === 'title' || game.time < (captionAt.get(text) ?? 0)) return;
+  captionAt.set(text, game.time + cooldown);
+  ui.caption.textContent = text;
+  captionTimer = 2.5;
+};
 let msgTimer = 0;
 function say(text, seconds = 2.2) {
   ui.msg.textContent = text;
@@ -236,26 +287,44 @@ function show(id) {
   $('grain').style.backgroundImage = `url(${c.toDataURL()})`;
 }
 
+// everything that depends on the difficulty, once, when the run starts
+function startRun() {
+  if (game.started) return;
+  game.started = true;
+  game.diff = DIFFICULTY[settings.difficulty];
+  if (game.monster) game.monster.goneTimer *= game.diff.gap;
+  player.breathSeconds = game.diff.breath;
+  spawnBatteries(game.diff.batteries);
+  for (const el of document.querySelectorAll('[data-setting=difficulty]')) el.disabled = true;
+}
+function pause() {
+  game.state = 'paused';
+  player.active = false;
+  show('paused');
+}
+let settingsFrom = 'title';
+for (const b of document.querySelectorAll('.openSettings')) b.addEventListener('click', () => { settingsFrom = b.closest('.screen').id; show('settings'); });
+$('settingsBack').addEventListener('click', () => show(settingsFrom));
+
 function begin() {
+  document.activeElement?.blur();        // or Space, held for breath, would press the button again
   audio.start();
+  startRun();
   game.state = 'playing';
   player.active = true;
   show(null);
   startHint();
-  if (!DEBUG) Promise.resolve(canvas.requestPointerLock()).catch(() => {});
+  // browsers refuse the lock for a second after Esc: go back to the pause screen, not a game without a mouse
+  if (!DEBUG) Promise.resolve(canvas.requestPointerLock()).catch(() => { if (game.state === 'playing') pause(); });
 }
 $('startBtn').addEventListener('click', begin);
 $('resumeBtn').addEventListener('click', begin);
 for (const b of document.querySelectorAll('.restart')) b.addEventListener('click', () => location.reload());
 document.addEventListener('pointerlockchange', () => {
   if (DEBUG) return;
-  if (document.pointerLockElement !== canvas && game.state === 'playing') {
-    game.state = 'paused';
-    player.active = false;
-    show('paused');
-  }
+  if (document.pointerLockElement !== canvas && game.state === 'playing') pause();
 });
-if (DEBUG) { game.state = 'playing'; player.active = true; show(null); startHint(); }
+if (DEBUG) { startRun(); game.state = 'playing'; player.active = true; show(null); startHint(); }
 
 function endGame(state) {
   game.state = state;
@@ -271,7 +340,9 @@ function openDoor(d, open, opts = {}) {
   d.target = open ? 1 : 0;
   d.speed = opts.slow ? 0.55 : 2.4;
   const dist = Math.hypot(d.x - player.pos.x, d.z - player.pos.z, (d.y - player.feetY) * 2);
-  const vol = Math.max(0, 1 - dist / 22) ** 1.5 * (opts.loud ? 1.6 : 1);
+  const vol = Math.max(0, 1 - dist / 22) ** 1.5 * (opts.loud ? 1.6 : opts.quiet ? 0.25 : 1);
+  if (opts.quiet) d.speed = 0.9;
+  if (opts.loud && vol > 0.1) audio.caption('[A door creaks open]', 4);
   if (open) audio.doorOpen(vol, opts.slow); else audio.doorClose(vol);
 }
 function updateDoors(dt) {
@@ -285,7 +356,7 @@ function updateDoors(dt) {
 for (const d of world.doors) if (d.dynamic) d.pose();
 
 // ---------- monster ----------
-function caught() {
+function caught(reason = '') {
   if (game.state !== 'playing') return;
   game.state = 'dying';
   game.dieTimer = 1.6;
@@ -293,7 +364,7 @@ function caught() {
   player.keys.clear();
   ui.prompt.textContent = '';
   ui.vignette.style.opacity = 0;
-  setFlash(true);
+  $('deathReason').textContent = reason;
   flashlight.intensity = 30;
   audio.scream();
   game.monster.startScare();
@@ -301,10 +372,23 @@ function caught() {
 if (data.settings.monsterStart && !params.has('nomonster')) {
   game.monster = new Monster({
     scene, world, data, physics, player, audio, game, camera,
-    flashlightOn: () => flashOn, openDoor, onCatch: caught,
+    flashlightOn: flashVisible, openDoor, onCatch: caught,
     sightBonus: () => (poweredFloors.has(currentFloor()) ? OBJ.sightBonus : 0),
   });
 }
+
+const director = new Director({
+  game, player, audio, lights, camera,
+  canGlimpse: (n) => flashVisible() && !poweredFloors.has(currentFloor()) && !lights.litNear(n.x, n.y, n.z),
+});
+player.onGasp = () => { audio.gasp(); if (player.hidden) game.monster?.heardGasp(player.hidden.spot); };
+bindSettings(() => {
+  player.sensitivity = settings.sensitivity;
+  audio.setVolume(settings.volume);
+  renderer.toneMappingExposure = settings.brightness;
+  lights.calm = settings.calm;
+  if (!settings.captions) ui.caption.textContent = '';
+});
 
 // ---------- interaction ----------
 const doorTargets = world.doors.filter((d) => d.type !== 'opening' && d.type !== 'glassPanel');
@@ -330,6 +414,7 @@ function findTarget() {
   }
   for (const p of panels) if (!p.powered) consider('panel', p, p.wx, p.group.position.y, p.wz, 2.0, panelLabel());
   for (const f of fuses) if (!f.taken) consider('fuse', f, f.mesh.position.x, f.mesh.position.y + 0.6, f.mesh.position.z, 1.9, 'E   Take the fuse');
+  for (const b of batteries) if (!b.taken) consider('battery', b, b.mesh.position.x, b.mesh.position.y + 0.6, b.mesh.position.z, 1.9, 'E   Take the batteries');
   for (const d of doorTargets) {
     const label = d.isExit ? 'E   Exit' : d.type === 'barrier' ? 'E   Look' : d.locked ? 'E   Try door' : d.target ? 'E   Close door' : 'E   Open door';
     consider('door', d, d.x, d.y + 1.2, d.z, 2.0, label);
@@ -359,6 +444,15 @@ function interact() {
     updateObjectiveHud();
     return;
   }
+  if (target.kind === 'battery') {
+    target.ref.taken = true;
+    scene.remove(target.ref.mesh);
+    game.spares++;
+    audio.pickup();
+    say('Batteries. Press R when the light fades.');
+    updateObjectiveHud();
+    return;
+  }
   if (target.kind === 'panel') {
     if (game.fuses <= 0) { audio.rattle(); say('The breaker needs a fuse.'); return; }
     if (!game.hold) { game.hold = { panel: target.ref, t: 0 }; audio.panelStart(); }
@@ -367,7 +461,9 @@ function interact() {
   if (target.kind === 'hide') {
     const h = target.ref;
     // the monster only knows about the spot if it was looking when you got in
-    game.hideSeen = !!game.monster?.seesPlayer;
+    game.hideSeen = !!game.monster?.sawHiding();
+    player.crouching = false;
+    say(flashVisible() ? 'F turns the light off. Hold SPACE to hold your breath.' : 'Hold SPACE to hold your breath.', 3);
     player.enterHide(h, world.levelY(h.floor));
     if (h.door) { const d = world.doors.find((x) => x.id === h.door); if (d) openDoor(d, false); }
     return;
@@ -390,14 +486,20 @@ function interact() {
     noise(d.x, d.y, d.z, 7);
     return;
   }
-  openDoor(d, !d.target);
-  noise(d.x, d.y, d.z, 14);
+  // crouched, doors are eased open: slower and much quieter
+  openDoor(d, !d.target, { quiet: player.crouching });
+  noise(d.x, d.y, d.z, player.crouching ? 4 : 14);
 }
 
 addEventListener('keydown', (e) => {
   if (e.repeat) return;
   if (e.code === 'KeyE') { game.eHeld = true; interact(); }
   if (e.code === 'KeyF' && game.state === 'playing') { setFlash(!flashOn); audio.click(); }
+  if (e.code === 'KeyR' && game.state === 'playing') {
+    if (!game.spares) say('No spare batteries.');
+    else if (game.battery > 0.9) say('This one is still full.');
+    else { game.spares--; game.battery = 1; audio.click(); updateObjectiveHud(); }
+  }
   if (!DEBUG) return;
   if (e.code === 'KeyM') minimap.toggle();
   if (e.code === 'KeyL') lights.setReview(!lights.review);
@@ -409,8 +511,8 @@ addEventListener('keyup', (e) => { if (e.code === 'KeyE') game.eHeld = false; })
 addEventListener('blur', () => { game.eHeld = false; });
 
 player.onStep = (sprint) => {
-  audio.footstep(sprint);
-  if (sprint) noise(player.pos.x, player.feetY, player.pos.z, 16);
+  audio.footstep(sprint, player.crouching);
+  if (!player.crouching) noise(player.pos.x, player.feetY, player.pos.z, sprint ? 16 : 5);
 };
 
 // ---------- debug HUD ----------
@@ -435,6 +537,7 @@ function whereAmI() {
 function debugMarks() {
   return [
     ...fuses.filter((f) => !f.taken).map((f) => ({ x: f.spawn.x, z: f.spawn.z, floor: f.spawn.floor, ch: 'F', color: '#ffb020' })),
+    ...batteries.filter((b) => !b.taken).map((b) => ({ x: b.spawn.x, z: b.spawn.z, floor: b.spawn.floor, ch: 'B', color: '#60ff80' })),
     ...panels.map((p) => ({ x: p.wx, z: p.wz, floor: p.floor, ch: 'P', color: p.powered ? '#30ff60' : '#ff3a2a' })),
   ];
 }
@@ -458,6 +561,7 @@ function update(dt) {
     player.update(dt);
     updateDoors(dt);
     game.monster?.update(dt);
+    director.update(dt);
     game.noises.length = 0;
     target = findTarget();
     ui.prompt.textContent = target ? target.label : '';
@@ -475,6 +579,11 @@ function update(dt) {
     ui.stamina.style.width = `${player.stamina * 100}%`;
     ui.stamina.classList.toggle('low', player.exhausted);
     ui.vignette.style.opacity = player.hidden ? 1 : 0;
+    ui.battery.style.width = `${game.battery * 100}%`;
+    ui.battery.classList.toggle('low', game.battery < 0.2);
+    ui.breathWrap.style.display = player.hidden ? 'block' : 'none';
+    ui.breath.style.width = `${player.breath * 100}%`;
+    ui.breath.classList.toggle('low', player.gasping);
     for (const f of fuses) if (!f.taken) f.mesh.rotation.y += dt * 1.2;
     // walkie sway
     walkie.position.y = -0.22 + Math.sin(player.bob * 2) * 0.006;
@@ -482,10 +591,12 @@ function update(dt) {
   } else if (game.state === 'dying') {
     game.monster?.update(dt);
     updateDoors(dt);
-    camera.rotation.z = (Math.random() - 0.5) * 0.05;
+    camera.rotation.z = settings.calm ? 0 : (Math.random() - 0.5) * 0.05;
     game.dieTimer -= dt;
     if (game.dieTimer <= 0) endGame('dead');
   }
+  if (game.state !== 'dying') updateFlash(dt);
+  if (captionTimer > 0) { captionTimer -= dt; if (captionTimer <= 0) ui.caption.textContent = ''; }
   if (msgTimer > 0) { msgTimer -= dt; if (msgTimer <= 0) ui.msg.style.opacity = 0; }
   const level = game.monster ? game.monster.staticLevel() : 0;
   audio.updateStatic(game.state === 'playing' || game.state === 'dying' ? level : 0, dt, game.state !== 'title');
@@ -503,11 +614,11 @@ function frame() {
   const dt = Math.min(clock.getDelta(), 0.05);
   update(dt);
   if (DEBUG) { updateHud(dt); minimap.draw(player, currentFloor(), game.monster, debugMarks()); }
-  grain.style.transform = `translate(${(Math.random() * 100) | 0}px, ${(Math.random() * 100) | 0}px)`;
+  if (!settings.calm) grain.style.transform = `translate(${(Math.random() * 100) | 0}px, ${(Math.random() * 100) | 0}px)`;
   renderer.render(scene, camera);
   requestAnimationFrame(frame);
 }
 frame();
 
 export { game, world, physics, player, audio, scene, camera, noise, endGame, openDoor, say, data };
-if (DEBUG) window.__game = { THREE, scene, camera, renderer, world, physics, player, data, game, lights, audio, update, interact, findTarget, fuses, panels, OBJ, resetPanel, poweredFloors, monster: game.monster, openDoor, setFlash, get target() { return target; }, set target(t) { target = t; } };
+if (DEBUG) window.__game = { THREE, scene, camera, renderer, world, physics, player, data, game, lights, audio, update, interact, findTarget, fuses, batteries, panels, director, settings, OBJ, resetPanel, poweredFloors, monster: game.monster, openDoor, setFlash, get target() { return target; }, set target(t) { target = t; } };

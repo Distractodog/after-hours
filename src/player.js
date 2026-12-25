@@ -5,6 +5,8 @@ const HEIGHT = 1.75;
 export const EYE = 1.62;
 export const WALK = 2.7;
 export const SPRINT = 5.2;
+const CROUCH = 1.4, CROUCH_EYE = 0.95;
+const BREATH_REGEN = 7;        // seconds to get a full breath back
 const SPRINT_SECONDS = 6;      // full bar lasts this long
 const REGEN_WALKING = 11;      // seconds to refill while walking
 const REGEN_STANDING = 7;      // seconds to refill while standing still
@@ -32,15 +34,26 @@ export class Player {
     this.onStep = null;      // callback(sprinting)
     this.isSprinting = false;
     this.speed = 0;
+    this.crouching = false;
+    this.breath = 1;
+    this.breathSeconds = 8;  // set from the difficulty
+    this.holding = false;    // holding breath right now (only while hidden)
+    this.gasping = false;    // ran out: cannot hold again until some breath is back
+    this.onGasp = null;
+    this.sensitivity = 1;
     camera.rotation.order = 'YXZ';
 
-    addEventListener('keydown', (e) => this.keys.add(e.code));
+    addEventListener('keydown', (e) => {
+      this.keys.add(e.code);
+      if (e.code === 'KeyC' && !e.repeat && this.active && !this.hidden) this.crouching = !this.crouching;
+      if (e.code === 'Space' && this.active) e.preventDefault();
+    });
     addEventListener('keyup', (e) => this.keys.delete(e.code));
     addEventListener('blur', () => this.keys.clear());
     dom.addEventListener('mousemove', (e) => {
       if (document.pointerLockElement !== dom || !this.active) return;
-      this.yaw -= e.movementX * 0.0022;
-      this.pitch = Math.max(-1.45, Math.min(1.45, this.pitch - e.movementY * 0.0022));
+      this.yaw -= e.movementX * 0.0022 * this.sensitivity;
+      this.pitch = Math.max(-1.45, Math.min(1.45, this.pitch - e.movementY * 0.0022 * this.sensitivity));
     });
   }
 
@@ -84,10 +97,21 @@ export class Player {
     const len = Math.hypot(f, s) || 1;
     f /= len; s /= len;
 
+    // breath
+    this.holding = !!this.hidden && this.active && k.has('Space') && !this.gasping;
+    if (this.holding) {
+      this.breath -= dt / this.breathSeconds;
+      if (this.breath <= 0) { this.breath = 0; this.holding = false; this.gasping = true; this.onGasp?.(); }
+    } else {
+      this.breath = Math.min(1, this.breath + dt / BREATH_REGEN);
+      if (this.breath > 0.4) this.gasping = false;
+    }
+
     // stamina
     const shift = k.has('ShiftLeft') || k.has('ShiftRight');
     this.isSprinting = shift && wantsMove && !this.exhausted && this.active;
     if (this.isSprinting) {
+      this.crouching = false;       // sprinting stands you up
       this.stamina -= dt / SPRINT_SECONDS;
       if (this.stamina <= 0) { this.stamina = 0; this.exhausted = true; }
     } else {
@@ -95,7 +119,7 @@ export class Player {
       if (this.stamina > 0.25) this.exhausted = false;
     }
 
-    const speed = this.isSprinting ? SPRINT : WALK;
+    const speed = this.isSprinting ? SPRINT : this.crouching ? CROUCH : WALK;
     const sin = Math.sin(this.yaw), cos = Math.cos(this.yaw);
     const tx = (-sin * f + cos * s) * speed;
     const tz = (-cos * f - sin * s) * speed;
@@ -140,7 +164,7 @@ export class Player {
       this.speed = 0;
     }
 
-    const eyeTarget = this.hidden ? this.hidden.spot.camY ?? 0.6 : EYE;
+    const eyeTarget = this.hidden ? this.hidden.spot.camY ?? 0.6 : this.crouching ? CROUCH_EYE : EYE;
     this.eye += (eyeTarget - this.eye) * Math.min(1, dt * 10);
     this.syncCamera(this.speed > 0.3 && this.onGround ? Math.sin(this.bob * 2) * (this.isSprinting ? 0.04 : 0.022) : 0);
   }

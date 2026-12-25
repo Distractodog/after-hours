@@ -79,7 +79,17 @@ function buildNav(world, data, physics) {
     if (Math.hypot(a.x - b.x, a.z - b.z) > 14) continue;
     if (clear(a, b)) link(a, b);
   }
-  return { nodes, clear };
+  // drop nodes that cannot be reached (a gap behind furniture): keep only the biggest connected part
+  let main = new Set();
+  const seen = new Set();
+  for (const n of nodes) {
+    if (seen.has(n)) continue;
+    const part = new Set([n]);
+    for (const k of part) for (const l of k.links) part.add(l.to);
+    for (const k of part) seen.add(k);
+    if (part.size > main.size) main = part;
+  }
+  return { nodes: nodes.filter((n) => main.has(n)), dropped: nodes.filter((n) => !main.has(n)), clear, roomAt };
 }
 
 function astar(nodes, start, goal) {
@@ -110,7 +120,7 @@ function astar(nodes, start, goal) {
 // size: a 2.5 m tall, narrow figure (under 0.46 m wide while moving) that walks hunched at about
 // 2.3 m and ducks to about 1.6 m to pass under the 2.1 m door lintels.
 const SIZE = 1.0;
-const SPEED = { patrol: 1.5, investigate: 2.1, chase: 4.0, search: 1.9 };
+const SPEED = { patrol: 1.5, investigate: 2.1, chase: 4.0, search: 1.9, inspect: 1.9, lurk: 1.5 };
 // face centre in model space at 1x (model faces +z), used if the glb has no face_anchor node
 const HEAD = new THREE.Vector3(0, 2.34, 0.255);
 // Its eyes are about 2.3 m up while it walks; it also looks from a normal standing height, so
@@ -120,9 +130,9 @@ const CATCH_DIST = 1.6;                        // long arms: it grabs from a str
 const SCARE_DIST = 0.21;                       // camera to face in the jump scare: the face fills the view
 // Spawn / despawn cycle, seconds and metres. The monster is only in the building part of the time.
 const CYCLE = {
-  firstDelay: 30,          // play time before it first appears
-  respawnMin: 30,          // gone for this long after it leaves ...
-  respawnMax: 45,          // ... up to this long
+  firstDelay: 75,          // play time before it first appears
+  respawnMin: 35,          // gone for this long after it leaves ...
+  respawnMax: 60,          // ... up to this long
   roamLimit: 75,           // leaves after roaming this long without ever seeing the player
   minSpawnDist: 12,        // walking distance from the player when it appears on the same floor
 };
@@ -150,6 +160,12 @@ const STEP_NEAR = 2;
 // nothing above the second (floors are 3.6 m apart, so another floor is always silent).
 const SAME_FLOOR_DY = [1, 2];
 
+// Checking a hiding spot. The player must hold their breath from `grace` seconds after it arrives
+// until it gives up. It lingers longer at a spot each time it nearly found someone there, so a
+// favourite spot ends up outlasting any breath.
+const INSPECT = { time: 3.5, perVisit: 2.25, grace: 1.2, mercy: 0.5, range: 9 };
+const LURK = { min: 20, max: 35, clickRange: 17 };
+
 export class Monster {
   constructor({ scene, world, data, physics, player, audio, game, camera, flashlightOn, openDoor, onCatch, sightBonus }) {
     Object.assign(this, { scene, world, data, physics, player, audio, game, camera, flashlightOn, openDoor, onCatch, sightBonus });
@@ -158,6 +174,16 @@ export class Monster {
     this.respawnMinGap = 15;
     this.alertTarget = null;
     this.nav = buildNav(world, data, physics);
+    // where it stands to look into each hiding spot: the nearest node in the same room (or, for a
+    // restroom stall, just outside the door)
+    this.spotNodes = new Map();
+    for (const h of data.hidingSpots ?? []) {
+      const y = world.levelY(h.floor), room = this.nav.roomAt(h.x, h.z, y)?.id;
+      const near = this.nav.nodes
+        .filter((n) => Math.abs(n.y - y) < 0.5 && !n.room?.includes('stall') && (n.room === room || room?.includes('stall')))
+        .sort((a, b) => Math.hypot(a.x - h.x, a.z - h.z) - Math.hypot(b.x - h.x, b.z - h.z));
+      if (near[0]) this.spotNodes.set(h, near[0]);
+    }
     const s = data.settings.monsterStart;
     this.pos = new THREE.Vector3(s.x, world.levelY(s.floor), s.z);
     this.yaw = Math.PI;
@@ -167,6 +193,10 @@ export class Monster {
     this.seesPlayer = false;
     this.lastSeen = null;
     this.lostTimer = 0;
+    this.notice = 0;                    // seconds it has been staring at the player before it charges
+    this.inspect = null;                // hiding spot being checked: { spot, certain, back, dur, t, ... }
+    this.checks = [];                   // hiding spots still to check in this search
+    this.visits = new Map();            // spot id -> times it nearly found the player there
     this.searchTimer = 0;
     this.senseTimer = 0;
     this.stepTimer = 0;
@@ -302,6 +332,7 @@ export class Monster {
   }
 
   goTo(x, y, z) {
+    this.listenFor = null; this.listenTimer = 0;
     const a = this.nearestNode(this.pos.x, this.pos.y, this.pos.z), b = this.nearestNode(x, y, z);
     if (!a || !b) { this.path = []; return false; }
     const p = astar(this.nav.nodes, a, b);
@@ -341,7 +372,9 @@ export class Monster {
   // STATIC_RANGE; 0.9 at STATIC_NEAR and closer; 1 while the player is looking at it.
   staticLevel() {
     if (!this.ready || this.phase === 'gone') return 0;
+    if (this.phase === 'glimpse') return 0;
     if (this.visible) return 1;
+    if (this.state === 'lurk' || this.phase === 'leaving') return 0;           // a silent radio does not mean it has gone
     const floor = this.sameFloorFactor();
     if (floor <= 0) return 0;
     const t = Math.min(1, Math.max(0, (STATIC_RANGE - this.flatDistToPlayer()) / (STATIC_RANGE - STATIC_NEAR)));
@@ -355,7 +388,7 @@ export class Monster {
     const floor = this.sameFloorFactor();
     if (floor <= 0) return 0;
     const t = Math.min(1, Math.max(0, (STEP_RANGE - this.flatDistToPlayer()) / (STEP_RANGE - STEP_NEAR)));
-    return 0.9 * t ** 1.5 * floor;
+    return 0.9 * t ** 1.5 * floor * (this.state === 'lurk' ? 0.35 : 1);
   }
 
   // Can the player see it? In range, on screen, and a clear line from the camera to its head or
@@ -380,10 +413,46 @@ export class Monster {
     return false;
   }
 
+  // Would the player have a clear line to it if it stood at this node?
+  inSight(n) {
+    if (Math.abs(n.y - this.player.feetY) > 2.2) return false;
+    const c = new THREE.Vector3().setFromMatrixPosition(this.camera.matrixWorld);
+    for (const h of [0.4, 1.2, 2.3]) {
+      const dx = n.x - c.x, dy = n.y + h * SIZE - c.y, dz = n.z - c.z, d = Math.hypot(dx, dy, dz);
+      if (d < 30 && this.physics.raycast(c.x, c.y, c.z, dx / d, dy / d, dz / d, d, true) >= d - 0.05) return true;
+    }
+    return false;
+  }
+
+  // ---- glimpses, run by director.js: it stands in view for a moment and is gone
+  glimpseNode() {
+    const p = this.player, fx = -Math.sin(p.yaw), fz = -Math.cos(p.yaw);
+    const c = this.nav.nodes.filter((n) => {
+      if (n.doorNode || n.stair || Math.abs(n.y - p.feetY) > 0.3) return false;
+      const dx = n.x - p.pos.x, dz = n.z - p.pos.z, d = Math.hypot(dx, dz);
+      return d > 8 && d < 17 && (dx * fx + dz * fz) / d > 0.92 && this.inSight(n);
+    });
+    return c[Math.floor(Math.random() * c.length)] ?? null;
+  }
+
+  showGlimpse(n) {
+    this.phase = 'glimpse';
+    this.pos.set(n.x, n.y, n.z);
+    this.yaw = Math.atan2(this.player.pos.x - n.x, this.player.pos.z - n.z);
+    this.group.position.copy(this.pos);
+    this.group.rotation.y = this.yaw;
+    this.group.visible = true;
+    this.play('Idle', 1, 0);
+  }
+
+  endGlimpse() {
+    this.phase = 'gone';
+    this.group.visible = false;
+  }
+
   // ---- spawn / despawn
   trySpawn() {
-    const p = this.player, cam = this.camera;
-    const c = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld);
+    const p = this.player;
     // walking distance from the player to every node
     const start = this.nearestNode(p.pos.x, p.feetY, p.pos.z, false);
     const dist = new Map([[start, 0]]), open = [start];
@@ -396,14 +465,6 @@ export class Monster {
         if (t < (dist.get(l.to) ?? Infinity)) { if (!dist.has(l.to)) open.push(l.to); dist.set(l.to, t); }
       }
     }
-    const inSight = (n) => {
-      if (Math.abs(n.y - p.feetY) > 2.2) return false;
-      for (const h of [0.4, 1.2, 2.3]) {
-        const dx = n.x - c.x, dy = n.y + h * SIZE - c.y, dz = n.z - c.z, d = Math.hypot(dx, dy, dz);
-        if (d < 30 && this.physics.raycast(c.x, c.y, c.z, dx / d, dy / d, dz / d, d, true) >= d - 0.05) return true;
-      }
-      return false;
-    };
     const cands = [];
     for (const n of this.nav.nodes) {
       if (n.doorNode || n.stair) continue;
@@ -411,7 +472,7 @@ export class Monster {
       const walk = dist.get(n) ?? Infinity;
       if (!otherFloor && walk < CYCLE.minSpawnDist) continue;
       if (walk === Infinity && !otherFloor) continue;
-      if (inSight(n)) continue;
+      if (this.inSight(n)) continue;
       cands.push({ n, score: (otherFloor ? 40 : 0) + Math.min(walk, 60) });
     }
     if (!cands.length) return false;
@@ -420,7 +481,8 @@ export class Monster {
     this.pos.set(pick.x, pick.y, pick.z);
     this.yaw = Math.random() * Math.PI * 2;
     Object.assign(this, { phase: 'active', state: 'patrol', path: [], wait: 1 + Math.random(), roamTime: 0, everSeen: false,
-      seesPlayer: false, lastSeen: null, lostTimer: 0, stuck: 0, senseTimer: 0, spawnNode: pick });
+      seesPlayer: false, lastSeen: null, lostTimer: 0, stuck: 0, senseTimer: 0, spawnNode: pick,
+      notice: 0, inspect: null, checks: [], listenFor: null, predicted: false });
     this.group.visible = true;
     this.group.position.copy(this.pos);
     this.group.rotation.y = this.yaw;
@@ -446,20 +508,124 @@ export class Monster {
   // a loud event it always hears (a breaker reset): if it is away, it comes back within `delay`
   // seconds (still spawning out of sight) and walks to the spot; if it is about, it goes now
   alert(x, y, z, delay) {
-    if (this.phase === 'gone') {
+    if (this.phase === 'gone' || this.phase === 'glimpse') {
       this.goneTimer = Math.min(this.goneTimer, delay);
       this.alertTarget = { x, y, z };
       return;
     }
     if (this.phase === 'leaving') this.phase = 'active';
-    if (this.state !== 'chase') { this.state = 'investigate'; this.goTo(x, y, z); this.wait = 0; }
+    if (this.state !== 'chase' && !this.inspect?.certain) { this.inspect = null; this.state = 'investigate'; this.lastSeen = { x, y, z }; this.goTo(x, y, z); this.wait = 0; }
+  }
+
+  // ---- hiding spots
+  // certain: it saw the player get in, so nothing will help them
+  beginInspect(spot, certain = false) {
+    const n = this.spotNodes.get(spot);
+    if (!n || !this.goTo(n.x, n.y, n.z)) return false;
+    if (this.phase === 'leaving') this.phase = 'active';
+    this.inspect = {
+      spot, certain, back: this.state === 'patrol' ? 'patrol' : 'search',
+      dur: INSPECT.time + INSPECT.perVisit * (this.visits.get(spot.id) ?? 0), t: 0, exposed: 0, sniff: 0.3,
+    };
+    this.state = 'inspect';
+    return true;
+  }
+
+  // returns true if the player was caught
+  updateInspect(dt) {
+    const I = this.inspect, p = this.player;
+    if (this.path.length) return false;
+    I.t += dt;
+    this.turnTo(I.spot.x, I.spot.z, dt);
+    const here = p.hidden?.spot === I.spot;
+    if (I.certain && here) {
+      if (I.t > 0.5) { this.onCatch('It watched you hide.'); return true; }
+      return false;
+    }
+    I.sniff -= dt;
+    if (I.sniff <= 0) {
+      I.sniff = 1.5 + Math.random() * 0.5;
+      if (this.sameFloorFactor() > 0 && this.flatDistToPlayer() < 7) this.audio.sniff(1 - this.flatDistToPlayer() / 8, this.panToPlayer());
+    }
+    if (here && I.t > INSPECT.grace && (!p.holding || this.flashlightOn())) {
+      I.exposed += dt;
+      if (I.exposed > INSPECT.mercy) {
+        this.onCatch(this.flashlightOn() ? 'It saw your light.' : 'It heard you breathing.');
+        return true;
+      }
+    }
+    if (I.t >= I.dur) {
+      if (here) this.visits.set(I.spot.id, (this.visits.get(I.spot.id) ?? 0) + 1);
+      this.inspect = null;
+      this.state = I.back;
+      this.wait = 0.5;
+      this.searchTimer = Math.max(this.searchTimer, 3);
+    }
+    return false;
+  }
+
+  // the hidden player ran out of breath
+  heardGasp(spot) {
+    if (this.phase !== 'active' && this.phase !== 'leaving') return;
+    if (this.sameFloorFactor() <= 0 || this.flatDistToPlayer() > 7 || this.inspect || this.state === 'chase') return;
+    this.beginInspect(spot);
+  }
+
+  // Did it see the player get into a spot just now?
+  sawHiding() {
+    return this.phase === 'active' && (this.seesPlayer || (this.state === 'chase' && this.lostTimer < 0.8));
+  }
+
+  // ---- pretending to leave: it walks off, the radio dies, and it stands just out of sight
+  startLurk() {
+    const o = this.lastSeen ?? this.pos;
+    const c = this.nav.nodes.filter((n) => {
+      const d = Math.hypot(n.x - o.x, n.z - o.z);
+      return !n.doorNode && !n.stair && Math.abs(n.y - o.y) < 1 && d > 5 && d < 14 && !this.inSight(n);
+    });
+    const n = c[Math.floor(Math.random() * c.length)];
+    if (!n || !this.goTo(n.x, n.y, n.z)) { this.leave(); return; }
+    this.state = 'lurk';
+    this.lurkTimer = LURK.min + Math.random() * (LURK.max - LURK.min);
+    this.clickTimer = 3;
+  }
+
+  updateLurk(dt) {
+    if (this.path.length) return;
+    const o = this.lastSeen ?? this.player.pos;
+    this.turnTo(o.x, o.z, dt);
+    this.clickTimer -= dt;
+    if (this.clickTimer <= 0) {
+      this.clickTimer = 5 + Math.random() * 3;
+      this.audio.throatClick(Math.max(0, 1 - this.flatDistToPlayer() / LURK.clickRange) * this.sameFloorFactor(), this.panToPlayer());
+    }
+    this.lurkTimer -= dt;
+    if (this.lurkTimer <= 0) this.leave();
+  }
+
+  turnTo(x, z, dt) {
+    const diff = ((Math.atan2(x - this.pos.x, z - this.pos.z) - this.yaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
+    this.yaw += diff * Math.min(1, dt * 5);
+  }
+
+  // -1 (it is on the player's left) .. 1 (right)
+  panToPlayer() {
+    const p = this.player, dx = this.pos.x - p.pos.x, dz = this.pos.z - p.pos.z;
+    return (dx * Math.cos(p.yaw) - dz * Math.sin(p.yaw)) / (Math.hypot(dx, dz) || 1);
+  }
+
+  // Seconds it stares before it charges: longer the farther away the player is.
+  noticeTime() {
+    const t = 0.15 + Math.min(1, this.flatDistToPlayer() / 20) * 1.1;
+    return this.state === 'search' || this.state === 'investigate' ? t * 0.5 : t;
   }
 
   despawn() {
     this.phase = 'gone';
     const lo = Math.max(this.respawnMinGap, CYCLE.respawnMin - this.respawnCut);
     const hi = Math.max(lo, CYCLE.respawnMax - this.respawnCut);
-    this.goneTimer = lo + Math.random() * (hi - lo);
+    this.goneTimer = (lo + Math.random() * (hi - lo)) * this.game.diff.gap;
+    this.inspect = null;
     this.group.visible = false;
     this.visible = false;
     this.seesPlayer = false;
@@ -470,14 +636,16 @@ export class Monster {
 
   canSee() {
     const p = this.player;
-    if (p.hidden && !this.game.hideSeen) return false;
+    if (p.hidden) return false;                 // hiding spots are handled by updateInspect
     const ex = this.pos.x, ez = this.pos.z;
-    const tx = p.pos.x, ty = p.feetY + (p.hidden ? 0.6 : 1.45), tz = p.pos.z;
+    const tx = p.pos.x, ty = p.feetY + (p.crouching ? 0.8 : 1.45), tz = p.pos.z;
     const dx = tx - ex, dz = tz - ez, flat = Math.hypot(dx, dz);
     // a lit flashlight gives the player away from much farther off
     let range = this.flashlightOn() ? 21 : 8.5;
     if (p.isSprinting) range += 3;
     if (this.state === 'chase') range += 4;
+    if (p.crouching) range *= 0.7;
+    range *= this.game.diff.sight;
     range += this.sightBonus?.() ?? 0;          // the player stands on a powered (lit) floor
     if (Math.hypot(flat, ty - this.pos.y - SIGHT_HEIGHTS[0]) > range) return false;
     if (flat > 2.2) {
@@ -493,10 +661,11 @@ export class Monster {
 
   hear() {
     let best = null;
+    const keen = this.listenTimer > 0 ? 1.5 : 1;   // it is standing at a door, listening
     for (const n of this.game.noises) {
       // global noises (a breaker reset) carry through floors: only horizontal distance counts
       const d = n.global ? Math.hypot(n.x - this.pos.x, n.z - this.pos.z) : Math.hypot(n.x - this.pos.x, n.z - this.pos.z, (n.y - this.pos.y) * 2);
-      if (d < n.radius && (!best || d < best.d)) best = { ...n, d };
+      if (d < n.radius * keen && (!best || d < best.d)) best = { ...n, d };
     }
     return best;
   }
@@ -513,12 +682,17 @@ export class Monster {
         if (!this.trySpawn()) this.goneTimer = 2;   // nowhere safe yet: try again shortly
         else if (this.alertTarget) {
           const a = this.alertTarget; this.alertTarget = null;
-          this.state = 'investigate'; this.goTo(a.x, a.y, a.z); this.wait = 0;
+          this.state = 'investigate'; this.lastSeen = { ...a }; this.goTo(a.x, a.y, a.z); this.wait = 0;
         }
       }
       return;
     }
+    if (this.phase === 'glimpse') { this.mixer.update(dt); return; }
     this.roamTime += dt;
+    if (p.hidden && this.game.hideSeen && !this.inspect?.certain) {
+      this.game.hideSeen = false;
+      this.beginInspect(p.hidden.spot, true);
+    }
 
     this.senseTimer -= dt;
     if (this.senseTimer <= 0) {
@@ -528,21 +702,38 @@ export class Monster {
       if (this.phase === 'leaving' && !this.visible) { this.despawn(); return; }
       this.seesPlayer = this.canSee();
       if (this.seesPlayer) {
-        this.everSeen = true;
         if (this.phase === 'leaving') this.phase = 'active';
-        this.lastSeen = { x: p.pos.x, y: p.feetY, z: p.pos.z };
+        this.lastSeen = { x: p.pos.x, y: p.feetY, z: p.pos.z, vx: p.vel.x, vz: p.vel.z };
         this.lostTimer = 0;
-        if (this.state !== 'chase') { this.state = 'chase'; this.path = []; this.repath = 0; }
+        if (this.state !== 'chase') {
+          this.notice += 0.1;
+          if (this.notice >= this.noticeTime()) {
+            Object.assign(this, { state: 'chase', path: [], repath: 0, notice: 0, inspect: null, predicted: false, everSeen: true });
+          }
+        }
+      } else if (this.notice > 0) {
+        // it only half saw something: go and look
+        this.notice = 0;
+        if (this.state !== 'chase' && !this.inspect) {
+          this.everSeen = true;
+          this.state = 'investigate';
+          this.goTo(this.lastSeen.x, this.lastSeen.y, this.lastSeen.z);
+        }
       }
     }
     const heard = this.hear();
-    if (heard && this.state !== 'chase') {
+    if (heard && this.state !== 'chase' && !this.inspect?.certain) {
+      this.inspect = null;
+      if (this.phase === 'leaving') this.phase = 'active';
       this.state = 'investigate';
+      this.lastSeen = { x: heard.x, y: heard.y, z: heard.z };   // search round here afterwards
       this.goTo(heard.x, heard.y, heard.z);
       this.wait = 0;
     }
 
-    let speed = SPEED[this.state];
+    const staring = this.seesPlayer && this.state !== 'chase';      // it has noticed: it stops and looks
+    if (staring) this.turnTo(p.pos.x, p.pos.z, dt);
+    let speed = this.state === 'chase' || this.inspect?.certain ? this.game.diff.chase : SPEED[this.state];
     if (this.state === 'chase') {
       if (!this.seesPlayer) {
         this.lostTimer += dt;
@@ -551,7 +742,7 @@ export class Monster {
           if (this.lastSeen && Math.hypot(this.lastSeen.x - this.pos.x, this.lastSeen.z - this.pos.z) > 1.2 && this.lostTimer < 12) {
             this.goTo(this.lastSeen.x, this.lastSeen.y, this.lastSeen.z);
             if (!this.path.length) this.startSearch();
-          } else this.startSearch();
+          } else if (!this.cutOff()) this.startSearch();
         }
       } else {
         this.detour = Math.max(0, (this.detour ?? 0) - dt);
@@ -572,12 +763,21 @@ export class Monster {
       // caught?
       const d = Math.hypot(p.pos.x - this.pos.x, p.pos.z - this.pos.z);
       if (d < CATCH_DIST && Math.abs(p.feetY - this.pos.y) < 1.0 && this.seesPlayer) { this.onCatch(); return; }
+    } else if (this.state === 'inspect') {
+      if (this.updateInspect(dt)) return;
+    } else if (this.state === 'lurk') {
+      this.updateLurk(dt);
     } else if (this.state === 'search') {
       this.searchTimer -= dt;
-      if (this.searchTimer <= 0) { this.path = []; this.wait = 0.5; this.leave(); }
+      if (this.searchTimer <= 0) {
+        this.path = []; this.wait = 0.5;
+        if (Math.random() < this.game.diff.feign) this.startLurk(); else this.leave();
+      }
       else if (!this.path.length) {
         this.wait -= dt;
-        if (this.wait <= 0) {
+        if (this.wait <= 0 && this.checks.length && this.beginInspect(this.checks.shift())) {
+          // on its way to look into a hiding spot
+        } else if (this.wait <= 0) {
           const o = this.lastSeen ?? this.pos;
           const near = this.nav.nodes.filter((n) => Math.abs(n.y - o.y) < 1 && Math.hypot(n.x - o.x, n.z - o.z) < 9 && !n.stair);
           const n = near[Math.floor(Math.random() * near.length)];
@@ -593,10 +793,10 @@ export class Monster {
       this.leave();
     } else if (!this.path.length) {
       this.wait -= dt;
-      if (this.wait <= 0) { this.pickPatrol(); this.wait = 1 + Math.random() * 2.5; }
+      if (this.wait <= 0) { if (!this.checkFavourite()) this.pickPatrol(); this.wait = 1 + Math.random() * 2.5; }
     }
 
-    const moving = this.path.length ? this.followPath(speed, dt) : this.state === 'chase' && this.seesPlayer;
+    const moving = staring ? false : this.path.length ? this.followPath(speed, dt) : this.state === 'chase' && this.seesPlayer;
     this.speed = moving ? speed : 0;
 
     // animation + sound
@@ -613,8 +813,7 @@ export class Monster {
       const crossed = b >= a ? Math.floor(b) - Math.floor(a) : 1;      // wrapped round the loop end
       if (crossed > 0) {
         const vol = this.stepVolume();
-        const rx = Math.cos(p.yaw), rz = -Math.sin(p.yaw), flat = Math.hypot(this.pos.x - p.pos.x, this.pos.z - p.pos.z) || 1;
-        this.audio.monsterStep(vol, ((this.pos.x - p.pos.x) * rx + (this.pos.z - p.pos.z) * rz) / flat, cur.getClip().name === 'Run' ? 1 : 0);
+        this.audio.monsterStep(vol, this.panToPlayer(), cur.getClip().name === 'Run' ? 1 : 0);
       }
     }
     this.lastClipTime = cur?.time ?? 0;
@@ -628,6 +827,34 @@ export class Monster {
     this.path = [];
     this.wait = 0.4;
     if (!this.lastSeen) this.lastSeen = { x: this.pos.x, y: this.pos.y, z: this.pos.z };
+    // look into up to two hiding spots round there, the ones that nearly worked before first
+    const o = this.lastSeen;
+    this.checks = [...this.spotNodes.keys()]
+      .map((h) => ({ h, d: Math.hypot(h.x - o.x, h.z - o.z), y: this.world.levelY(h.floor) }))
+      .filter((c) => Math.abs(c.y - o.y) < 1 && c.d < INSPECT.range)
+      .sort((a, b) => (a.d - 3 * (this.visits.get(a.h.id) ?? 0)) - (b.d - 3 * (this.visits.get(b.h.id) ?? 0)))
+      .slice(0, 2).map((c) => c.h);
+  }
+
+  // Lost them where it last saw them: once per chase, carry on the way they were running.
+  cutOff() {
+    const o = this.lastSeen;
+    if (this.predicted || !o || Math.hypot(o.vx ?? 0, o.vz ?? 0) < 1) return false;
+    this.predicted = true;
+    const v = Math.hypot(o.vx, o.vz), x = o.x + (o.vx / v) * 8, z = o.z + (o.vz / v) * 8;
+    const n = this.nav.nodes
+      .filter((k) => !k.doorNode && Math.abs(k.y - o.y) < 1)
+      .sort((a, b) => Math.hypot(a.x - x, a.z - z) - Math.hypot(b.x - x, b.z - z))[0];
+    if (!n || !this.goTo(n.x, n.y, n.z)) return false;
+    this.lastSeen = { x: n.x, y: n.y, z: n.z };
+    return true;
+  }
+
+  // On patrol it sometimes drops by a spot where it nearly found someone.
+  checkFavourite() {
+    if (!this.visits.size || Math.random() > 0.2) return false;
+    const ids = [...this.visits.keys()], id = ids[Math.floor(Math.random() * ids.length)];
+    return this.beginInspect([...this.spotNodes.keys()].find((h) => h.id === id));
   }
 
   moveToward(x, z, speed, dt, collide) {
@@ -652,6 +879,16 @@ export class Monster {
     if (prev) {
       const l = prev.links.find((k) => k.to === next && k.door);
       if (l && l.door.t < 0.85) {
+        // in no hurry: stop and listen at the door first
+        if (l.door.target !== 1 && this.state !== 'chase' && !this.inspect?.certain) {
+          if (this.listenFor !== l.door) {
+            this.listenFor = l.door;
+            this.listenTimer = 1.2 + Math.random() * 1.6;
+            if (this.stepVolume() > 0.1) this.audio.caption('[The footsteps stop at a door]', 6);
+          }
+          this.listenTimer -= dt;
+          if (this.listenTimer > 0) { this.play('Idle'); return false; }
+        }
         if (l.door.target !== 1) {
           this.openDoor(l.door, true, { slow: true, loud: true });
         }
@@ -666,6 +903,7 @@ export class Monster {
       if (this.stuck > 1.5) { this.pos.x = next.x; this.pos.z = next.z; this.pos.y = next.y; }
       this.stuck = 0;
       this.prevNode = this.path.shift();
+      this.listenFor = null; this.listenTimer = 0;
     }
     return true;
   }

@@ -4,20 +4,31 @@ export class Audio {
   constructor() {
     this.ctx = null;
     this.staticLevel = 0;
+    this.volume = 0.9;
+    this.onCaption = null;   // (text, seconds before the same text may show again)
   }
+
+  setVolume(v) {
+    this.volume = v;
+    if (this.ctx) this.out.gain.setTargetAtTime(v, this.ctx.currentTime, 0.02);
+  }
+
+  caption(text, cooldown = 3) { this.onCaption?.(text, cooldown); }
 
   // Must be called from a user gesture (the click that starts the game).
   start() {
     if (this.ctx) { this.ctx.resume(); return; }
     const ctx = (this.ctx = new (window.AudioContext || window.webkitAudioContext)());
+    this.out = ctx.createGain();            // the volume setting: everything goes through it
+    this.out.gain.value = this.volume;
+    this.out.connect(ctx.destination);
     this.master = ctx.createGain();
-    this.master.gain.value = 0.9;
     // brick-wall-ish limiter so the loud moments (static at full + the terror layer) get loud
     // without hard digital clipping. The death scream bypasses it on purpose.
     this.limiter = ctx.createDynamicsCompressor();
     this.limiter.threshold.value = -8; this.limiter.knee.value = 4; this.limiter.ratio.value = 20;
     this.limiter.attack.value = 0.002; this.limiter.release.value = 0.2;
-    this.master.connect(this.limiter).connect(ctx.destination);
+    this.master.connect(this.limiter).connect(this.out);
 
     // shared white-noise buffer
     const len = ctx.sampleRate * 2;
@@ -123,6 +134,8 @@ export class Audio {
     if (!radioOn) level = 0;
     this.staticLevel += (level - this.staticLevel) * Math.min(1, dt * 4);
     if (level <= 0 && this.staticLevel < 0.004) this.staticLevel = 0;   // the smoothing never reaches 0 on its own
+    if (this.staticLevel > 0.6) this.caption('[Radio shrieks with static]', 12);
+    else if (this.staticLevel > 0.08) this.caption('[Radio crackles]', 12);
     const l = this.staticLevel, t = this.ctx.currentTime, gain = this.staticGain.gain;
     if (l <= 0) {
       // fade out, then hold at exactly 0
@@ -172,7 +185,8 @@ export class Audio {
 
   // the player's own step: a light, short shoe tap (high and quiet) so it can never be mistaken
   // for the monster's heavy low thud
-  footstep(sprint) {
+  footstep(sprint, soft = false) {
+    if (soft) { this.burst({ dur: 0.05, freq: 500, gain: 0.02, attack: 0.01 }); return; }
     this.burst({ dur: 0.04, freq: 1500 + Math.random() * 300, type: 'bandpass', q: 1.2, gain: sprint ? 0.05 : 0.03, attack: 0.002 });
     this.burst({ dur: 0.025, freq: 3200, type: 'highpass', gain: sprint ? 0.02 : 0.012, attack: 0.001, when: 0.01 });
   }
@@ -240,10 +254,62 @@ export class Audio {
   // flattening on the floor and the toes peeling after it. `heavy` 0..1 (a running step lands harder).
   monsterStep(vol, pan, heavy = 0) {
     if (vol < 0.004) return;
+    this.caption(`[${heavy ? 'Running' : 'Heavy'} footsteps${pan < -0.4 ? ', left' : pan > 0.4 ? ', right' : ''}]`, 5);
     const g = vol * (1 + heavy * 0.5);
     this.burst({ dur: 0.22, freq: 95 + Math.random() * 30, gain: Math.min(0.9, g * 1.1), pan, attack: 0.006 });
     this.burst({ dur: 0.07, freq: 850 + Math.random() * 250, type: 'bandpass', q: 1.4, gain: Math.min(0.4, g * 0.45), pan, when: 0.035 });
     this.burst({ dur: 0.05, freq: 1900 + Math.random() * 600, type: 'bandpass', q: 2.5, gain: Math.min(0.16, g * 0.16), pan, when: 0.11 + Math.random() * 0.03 });
+  }
+
+  // It is smelling round a hiding spot: two wet breaths in.
+  sniff(vol, pan) {
+    this.caption('[Sniffing, very close]', 4);
+    for (const when of [0, 0.28]) this.burst({ dur: 0.24, freq: 1300 + Math.random() * 500, type: 'bandpass', q: 1.6, gain: 0.28 * vol, attack: 0.12, pan, when });
+  }
+
+  // The only thing that gives it away while it stands and waits: a dry click in the throat.
+  throatClick(vol, pan) {
+    if (vol < 0.02) return;
+    this.caption('[Clicking]', 4);
+    for (let i = 0; i < 5; i++) this.burst({ dur: 0.03, freq: 1100 + i * 60, type: 'bandpass', q: 7, gain: 0.5 * vol, attack: 0.002, pan, when: i * (0.07 + Math.random() * 0.03) });
+  }
+
+  // The player, out of breath.
+  gasp() {
+    this.caption('[You gasp for air]', 1);
+    this.burst({ dur: 0.5, freq: 1500, type: 'bandpass', q: 0.9, gain: 0.4, attack: 0.2 });
+    this.burst({ dur: 0.6, freq: 800, type: 'bandpass', q: 0.9, gain: 0.25, attack: 0.1, when: 0.5 });
+  }
+
+  flashFail() {
+    this.burst({ dur: 0.03, freq: 2600, type: 'highpass', gain: 0.2 });
+    this.tone({ from: 60, to: 34, dur: 1.1, gain: 0.22 });
+  }
+
+  bulbDies() {
+    this.caption('[A light burns out]', 1);
+    for (let i = 0; i < 5; i++) this.burst({ dur: 0.05, freq: 3000, type: 'highpass', gain: 0.09, when: Math.random() });
+    this.burst({ dur: 0.12, freq: 2400, type: 'bandpass', q: 2, gain: 0.3, when: 1.1 });
+  }
+
+  // Something elsewhere in the building. Never the monster: it only sets the mood.
+  distant() {
+    if (!this.ctx) return;
+    const pan = Math.random() * 1.6 - 0.8;
+    const pick = Math.floor(Math.random() * 4);
+    if (pick === 0) {
+      this.caption('[A door closes, far away]');
+      this.burst({ dur: 0.5, freq: 160, gain: 0.3, pan });
+    } else if (pick === 1) {
+      this.caption('[Something is dragged across the floor above]');
+      for (let i = 0; i < 3; i++) this.burst({ dur: 0.9, freq: 210, type: 'bandpass', q: 2, gain: 0.22, attack: 0.3, pan, when: i * 1.1 });
+    } else if (pick === 2) {
+      this.caption('[Three slow knocks]');
+      for (let i = 0; i < 3; i++) this.burst({ dur: 0.14, freq: 240, gain: 0.3, pan, when: i * 0.75 });
+    } else {
+      this.caption('[Pipes groan]');
+      this.tone({ from: 92, to: 61, dur: 2.6, gain: 0.07, type: 'triangle' });
+    }
   }
 
   scream() {
@@ -258,7 +324,7 @@ export class Audio {
     const curve = new Float32Array(256);
     for (let i = 0; i < 256; i++) { const x = (i * 2) / 256 - 1; curve[i] = Math.tanh(x * 6); }
     shape.curve = curve;
-    shape.connect(out).connect(ctx.destination);
+    shape.connect(out).connect(this.out);
     for (const [f0, f1, type] of [[620, 1500, 'sawtooth'], [655, 1380, 'square'], [311, 760, 'sawtooth']]) {
       const o = ctx.createOscillator(); o.type = type;
       o.frequency.setValueAtTime(f0, t);
